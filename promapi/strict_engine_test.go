@@ -184,7 +184,7 @@ func TestStrictEngineUnsupportedFallback(t *testing.T) {
 						t.Fatalf("unsupported expression selected strict evaluation (range=%v)", ranged)
 					}
 					w := httptest.NewRecorder()
-					a.writeQueryResult(w, query.Exec(t.Context()), expression, 0, queryJSON, ranged, ranged)
+					a.writeQueryResult(w, query.Exec(t.Context()), expression, 0, queryJSON, ranged, ranged, strictAnnotationExpr(query))
 					query.Close()
 					responses = append(responses, w)
 				}

@@ -1,0 +1,145 @@
+[
+  {
+    "name": "subquery bound",
+    "endpoint": "query",
+    "query": "max_over_time(demo_window[2s:700ms])",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"3\"]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"3\"]}]}}"
+    }
+  },
+  {
+    "name": "subquery offset bound",
+    "endpoint": "query",
+    "query": "max_over_time(demo_window[2s:700ms] offset 100ms)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"3\"]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"3\"]}]}}"
+    }
+  },
+  {
+    "name": "subquery bound at",
+    "endpoint": "query_range",
+    "query": "max_over_time(demo_window[2s:700ms] @ 11.1)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"3\"],[11.700,\"3\"],[12.400,\"3\"]]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"3\"],[11.700,\"3\"],[12.400,\"3\"]]}]}}"
+    }
+  },
+  {
+    "name": "duplicate matcher",
+    "endpoint": "query",
+    "query": "demo_window{z!=\"x\",a=~\".*\",z!=\"x\",a!~\"bad\"}",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_window\"},\"value\":[11,\"4\"]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_window\"},\"value\":[11,\"4\"]}]}}"
+    }
+  },
+  {
+    "name": "binary ordinal scalar",
+    "endpoint": "query_range",
+    "query": "3 - demo_rank",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"id\":\"1\",\"zone\":\"a\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"2\",\"zone\":\"b\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"3\",\"zone\":\"b\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"4\",\"zone\":\"a\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"5\",\"zone\":\"c\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"6\",\"zone\":\"c\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"id\":\"1\",\"zone\":\"a\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"2\",\"zone\":\"b\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"3\",\"zone\":\"b\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"4\",\"zone\":\"a\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"5\",\"zone\":\"c\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]},{\"metric\":{\"id\":\"6\",\"zone\":\"c\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]}]}}"
+    }
+  },
+  {
+    "name": "binary ordinal vector",
+    "endpoint": "query_range",
+    "query": "demo_many + on(key) demo_one",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"key\":\"clean\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"key\":\"clean\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]}]}}"
+    }
+  },
+  {
+    "name": "binary ordinal comparison",
+    "endpoint": "query_range",
+    "query": "3 < bool demo_window",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]}]}}"
+    }
+  },
+  {
+    "name": "disjoint OR",
+    "endpoint": "query_range",
+    "query": "label_replace(demo_many,\"kind\",\"left\",\"\",\"\") or on(kind) label_replace(demo_one,\"kind\",\"right\",\"\",\"\")",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"__name__\":\"demo_many\",\"key\":\"clean\",\"kind\":\"left\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"clean\",\"kind\":\"right\",\"replica\":\"a\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"kind\":\"right\",\"replica\":\"a\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"kind\":\"right\",\"replica\":\"b\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"__name__\":\"demo_many\",\"key\":\"clean\",\"kind\":\"left\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"clean\",\"kind\":\"right\",\"replica\":\"a\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"kind\":\"right\",\"replica\":\"a\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"kind\":\"right\",\"replica\":\"b\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]}]}}"
+    }
+  },
+  {
+    "name": "common call annotation",
+    "endpoint": "query",
+    "query": "rate(demo_mean_window[1s]) + rate(demo_mean_window[1s])",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"20000000000000004\"]}]},\"infos\":[\"PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: \\\"demo_mean_window\\\" (1:6)\"]}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"20000000000000004\"]}]},\"infos\":[\"PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: \\\"demo_mean_window\\\" (1:6)\"]}"
+    }
+  },
+  {
+    "name": "empty join annotation",
+    "endpoint": "query",
+    "query": "rate(demo_mean_window[1s]) + on(key) demo_many",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}"
+    }
+  },
+  {
+    "name": "subquery series order",
+    "endpoint": "query",
+    "query": "last_over_time((demo_rank or demo_one)[1s:1s])",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"clean\",\"replica\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"replica\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"replica\":\"b\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"1\",\"zone\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"2\",\"zone\":\"b\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"3\",\"zone\":\"b\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"4\",\"zone\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"5\",\"zone\":\"c\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"6\",\"zone\":\"c\"},\"value\":[11,\"1\"]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"clean\",\"replica\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"replica\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_one\",\"key\":\"used\",\"replica\":\"b\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"1\",\"zone\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"2\",\"zone\":\"b\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"3\",\"zone\":\"b\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"4\",\"zone\":\"a\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"5\",\"zone\":\"c\"},\"value\":[11,\"1\"]},{\"metric\":{\"__name__\":\"demo_rank\",\"id\":\"6\",\"zone\":\"c\"},\"value\":[11,\"1\"]}]}}"
+    }
+  }
+]

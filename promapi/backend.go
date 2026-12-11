@@ -9,14 +9,16 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
 	"github.com/go-graphite/carbonapi/zipper/types"
 )
 
 type backend struct {
-	url    string
-	client *http.Client
+	url          string
+	client       *http.Client
+	capabilities *atomic.Uint32
 }
 
 func selectBackends(urls []string, groups []types.BackendServer) ([]backend, error) {
@@ -48,18 +50,76 @@ func selectBackends(urls []string, groups []types.BackendServer) ([]backend, err
 		if client == nil {
 			return nil, fmt.Errorf("prometheus backend %q matches multiple upstreams", base)
 		}
-		backends = append(backends, backend{url: base, client: client})
+		backends = append(backends, backend{url: base, client: client, capabilities: new(atomic.Uint32)})
 	}
 	return backends, nil
 }
 
 func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, visit func(promwire.Series) error) error {
-	return b.readSelect(ctx, selectPath, req, func(body io.Reader) error {
+	return b.readSelect(ctx, selectPath, req, selectDecoder(req, visit))
+}
+
+func selectDecoder(req promwire.SelectRequest, visit func(promwire.Series) error) func(io.Reader) error {
+	return func(body io.Reader) error {
 		if req.AcceptXOR {
 			return promwire.ReadChunkSelectResponse(body, visit)
 		}
 		return promwire.ReadSelectResponse(body, visit)
-	})
+	}
+}
+
+const selectCapabilitiesHeader = "X-Prom-Select-Capabilities"
+
+type selectCapabilities uint32
+
+const (
+	selectAlignedBounds selectCapabilities = 1 << iota
+	selectSourceSeries
+)
+
+var errSelectCapabilityDeclined = errors.New("select backend did not confirm the requested capabilities")
+
+func advertisedSelectCapabilities(header http.Header) selectCapabilities {
+	var caps selectCapabilities
+	for _, field := range header.Values(selectCapabilitiesHeader) {
+		for token := range strings.SplitSeq(field, ",") {
+			switch strings.TrimSpace(token) {
+			case "aligned-bounds":
+				caps |= selectAlignedBounds
+			case "source-series":
+				caps |= selectSourceSeries
+			}
+		}
+	}
+	return caps
+}
+
+// Learn capabilities from ordinary select responses. A rolling downgrade or a
+// mixed upstream can decline the enhanced request before any series is consumed.
+func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectRequest, alignedStart int64, visit func(promwire.Series, bool) error) error {
+	req := legacy
+	var caps, required selectCapabilities
+	if b.capabilities != nil {
+		caps = selectCapabilities(b.capabilities.Load())
+	}
+	if caps&selectAlignedBounds != 0 && alignedStart > legacy.Start {
+		req.Start = alignedStart
+		required |= selectAlignedBounds
+	}
+	if caps&selectSourceSeries != 0 {
+		req.KeepSourceSeries = true
+		required |= selectSourceSeries
+	}
+	read := func(req promwire.SelectRequest, required selectCapabilities) error {
+		decode := selectDecoder(req, func(series promwire.Series) error {
+			return visit(series, required&selectSourceSeries != 0)
+		})
+		return b.readSelectWithCapabilities(ctx, selectPath, req, decode, true, required)
+	}
+	if err := read(req, required); !errors.Is(err, errSelectCapabilityDeclined) {
+		return err
+	}
+	return read(legacy, 0)
 }
 
 type selectHTTPError struct {
@@ -73,6 +133,10 @@ func (e *selectHTTPError) Error() string {
 }
 
 func (b backend) readSelect(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error) error {
+	return b.readSelectWithCapabilities(ctx, path, req, read, false, 0)
+}
+
+func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn bool, required selectCapabilities) error {
 	body := promwire.EncodeSelectRequest(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url+"/prom/v1/"+path, bytes.NewReader(body))
 	if err != nil {
@@ -94,6 +158,14 @@ func (b backend) readSelect(ctx context.Context, path string, req promwire.Selec
 		return err
 	}
 	defer resp.Body.Close()
+	var advertised selectCapabilities
+	if learn && b.capabilities != nil {
+		advertised = advertisedSelectCapabilities(resp.Header)
+		if advertised&required != required {
+			b.capabilities.Store(uint32(advertised))
+			return errSelectCapabilityDeclined
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		// Keep the diagnostic bounded and accept only recognized query-limit
 		// responses from sample reads. Backend error pages stay private.
@@ -111,6 +183,9 @@ func (b backend) readSelect(ctx context.Context, path string, req promwire.Selec
 	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || contentType != promwire.ContentType {
 		return errors.New("unexpected select response content type")
+	}
+	if learn && b.capabilities != nil {
+		b.capabilities.Store(uint32(advertised))
 	}
 	return read(resp.Body)
 }

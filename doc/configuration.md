@@ -562,6 +562,17 @@ Strict mode uses the serial evaluator. Expressions outside the compatibility
 profile, such as histogram trim operators and extended range selectors, keep
 ordinary Prometheus evaluation. Parser feature gates still apply in all modes.
 
+
+Strict evaluation also preserves selector matcher order and applies Mimir's
+pre-evaluation rules for vector matching, series conflicts, and annotation
+positions. It starts with the existing sample request. A native select response
+can advertise `X-Prom-Select-Capabilities` with the comma-separated tokens
+`aligned-bounds` (align the lower bound of a subquery read) and `source-series`
+(request source-series headers with `X-Prom-Select-Metadata: chunks`). CarbonAPI
+requires the response to an enhanced request to confirm the capabilities it
+used. If they are absent, it repeats the original request before consuming any
+series.
+
 The enabled Prometheus API accepts `holt_winters` and evaluates it with
 Prometheus's double exponential smoothing function. The execution parser keeps
 the upstream experimental gates for the canonical spelling and other functions.

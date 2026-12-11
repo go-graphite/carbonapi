@@ -1,0 +1,148 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 5152f28..49816b1 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1076,6 +1076,74 @@ func getTimeRangesForSelector(s *parser.EvalStmt, n *parser.VectorSelector, path
+ 	return start, end
+ }
+ 
++// MQE aligns each subquery fetch start upwards, retaining the parent end.
++// The query-wide querier bounds remain conservative in FindMinMaxTime.
++func (ng *Engine) selectorFetchRange(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node, evalRange time.Duration) (int64, int64) {
++	aligned := *s
++	start, end := timestamp.FromTime(s.Start), timestamp.FromTime(s.End)
++	for _, node := range path {
++		subq, ok := node.(*parser.SubqueryExpr)
++		if !ok {
++			continue
++		}
++		if subq.Timestamp != nil {
++			start, end = *subq.Timestamp, *subq.Timestamp
++		}
++		offset := durationMilliseconds(subq.OriginalOffset)
++		lower := start - offset - durationMilliseconds(subq.Range)
++		step := durationMilliseconds(subq.Step)
++		if step == 0 {
++			step = ng.noStepSubqueryIntervalFn(durationMilliseconds(subq.Range))
++		}
++		if step <= 0 {
++			return getTimeRangesForSelector(s, n, path, evalRange)
++		}
++		start = step * (lower / step)
++		if start < lower {
++			start += step
++		}
++		end -= offset
++	}
++	aligned.Start, aligned.End = timestamp.Time(start), timestamp.Time(end)
++	return getTimeRangesForSelector(&aligned, n, nil, evalRange)
++}
++
++// Only an unconditional, literal label assignment proves disjoint match keys.
++func disjointConstantLabels(e *parser.BinaryExpr) bool {
++	constant := func(expr parser.Expr) (string, string) {
++		for {
++			paren, ok := expr.(*parser.ParenExpr)
++			if !ok {
++				break
++			}
++			expr = paren.Expr
++		}
++		call, ok := expr.(*parser.Call)
++		if !ok || call.Func.Name != "label_replace" || len(call.Args) != 5 {
++			return "", ""
++		}
++		values := make([]string, 4)
++		for i := range values {
++			arg, ok := call.Args[i+1].(*parser.StringLiteral)
++			if !ok {
++				return "", ""
++			}
++			values[i] = arg.Val
++		}
++		if values[0] == "" || values[0] == labels.MetricName || values[1] == "" || strings.Contains(values[1], "$") || values[2] != "" || values[3] != "" {
++			return "", ""
++		}
++		return values[0], values[1]
++	}
++	name, left := constant(e.LHS)
++	rightName, right := constant(e.RHS)
++	if name == "" || name != rightName || left == right {
++		return false
++	}
++	included := slices.Contains(e.VectorMatching.MatchingLabels, name)
++	return included == e.VectorMatching.On
++}
++
+ func (ng *Engine) getLastSubqueryInterval(path []parser.Node) time.Duration {
+ 	var interval time.Duration
+ 	for _, node := range path {
+@@ -1116,14 +1184,29 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
+ 				hints.SelectWindows = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
+ 				hints.SelectLatest = evalRange == 0 && hints.SelectWindows
+ 			}
+-			evalRange = 0
+ 			hints.By, hints.Grouping = extractGroupsFromPath(path)
++			selectSeries := func() storage.SeriesSet {
++				return querier.Select(ctx, true, hints, n.LabelMatchers...)
++			}
++			if strictCompatibility {
++				if q, ok := querier.(interface {
++					SelectParsed(context.Context, *storage.SelectHints, int64, *parser.VectorSelector) storage.SeriesSet
++				}); ok {
++					alignedStart := start
++					if hints.SelectWindows && len(path) != 0 {
++						lower, upper := ng.selectorFetchRange(s, n, path, evalRange)
++						if lower > start && lower <= hints.EvalStart && upper == end {
++							alignedStart = lower
++						}
++					}
++					selectSeries = func() storage.SeriesSet { return q.SelectParsed(ctx, hints, alignedStart, n) }
++				}
++			}
++			evalRange = 0
+ 			if strictCompatibility && mqeDefersSelector(n, path) {
+-				n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: func() storage.SeriesSet {
+-					return querier.Select(ctx, true, hints, n.LabelMatchers...)
+-				}}
++				n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: selectSeries}
+ 			} else {
+-				n.UnexpandedSeriesSet = querier.Select(ctx, true, hints, n.LabelMatchers...)
++				n.UnexpandedSeriesSet = selectSeries()
+ 			}
+ 		case *parser.MatrixSelector:
+ 			evalRange = n.Range
+@@ -1132,11 +1215,17 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
+ 	})
+ }
+ 
+-// mqeDefersSelector reports whether a selector is on the right of an AND or UNLESS.
++// mqeDefersSelector leaves demand-sensitive operands for the evaluator to open.
+ func mqeDefersSelector(selector *parser.VectorSelector, path []parser.Node) bool {
+ 	for i, ancestor := range path {
+ 		binary, ok := ancestor.(*parser.BinaryExpr)
+-		if !ok || binary.Op != parser.LAND && binary.Op != parser.LUNLESS {
++		if !ok {
++			continue
++		}
++		if binary.Op == parser.LOR && disjointConstantLabels(binary) {
++			return true
++		}
++		if binary.Op != parser.LAND && binary.Op != parser.LUNLESS {
+ 			continue
+ 		}
+ 		var child parser.Node = selector
+@@ -2841,6 +2930,13 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 					return ev.VectorAnd(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
+ 				}, e.LHS, e.RHS)
+ 			case parser.LOR:
++				// MQE can emit a disjoint RHS without consuming the LHS.
++				// Preserve OR precedence while matching that demand/error order.
++				if ev.strictCompatibility && disjointConstantLabels(e) {
++					return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++						return ev.VectorOr(v[1], v[0], e.VectorMatching, sh[1], sh[0], enh), nil
++					}, e.RHS, e.LHS)
++				}
+ 				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+ 					return ev.VectorOr(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
+ 				}, e.LHS, e.RHS)
