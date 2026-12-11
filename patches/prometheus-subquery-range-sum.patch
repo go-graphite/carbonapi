@@ -1,0 +1,302 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 6d049a7..4d7a6c8 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1412,6 +1412,8 @@ type evaluator struct {
+ 	useStartTimestamps       bool
+ 	rangeOptimizations       bool
+ 	disableRangeFastPaths    bool
++	inSubquery               bool
++	rangeSum                 *rangeSum
+ 	querier                  storage.Querier
+ 	strictCompatibility      bool
+ 	mqeMetadata              *mqeMetadataState
+@@ -2341,6 +2343,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 		querier:                  ev.querier,
+ 		strictCompatibility:      ev.strictCompatibility,
+ 		disableRangeFastPaths:    ev.disableRangeFastPaths,
++		inSubquery:               true,
+ 		mqeMetadata:              ev.mqeMetadata,
+ 	}
+ 
+@@ -2622,12 +2625,19 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 		fp, ws := newFParams(ctx, ev, e.Param)
+ 		warnings.Merge(ws)
+ 		// Now fetch the data to be aggregated.
++		sum := ev.planRangeSum(e)
++		ev.rangeSum = sum
+ 		val, ws := ev.eval(ctx, e.Expr)
++		ev.rangeSum = nil
+ 		warnings.Merge(ws)
+-		inputMatrix := val.(Matrix)
+ 
+-		result, ws := ev.rangeEvalAgg(ctx, e, sortedGrouping, inputMatrix, fp)
+-		warnings.Merge(ws)
++		var result Matrix
++		if sum != nil && sum.input != nil {
++			result = sum.result(ctx, ev)
++		} else {
++			result, ws = ev.rangeEvalAgg(ctx, e, sortedGrouping, val.(Matrix), fp)
++			warnings.Merge(ws)
++		}
+ 		ev.currentSamples = originalNumSamples + result.TotalSamples()
+ 		ev.samplesStats.UpdatePeak(ev.currentSamples)
+ 
+@@ -2746,6 +2756,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 		if err != nil {
+ 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
+ 		}
++		sum := ev.prepareRangeSum(ctx, e, selVS.Series, numSteps)
++		reuseOutput := ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
++		var outputFloats []FPoint
+ 		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
+ 		offset := durationMilliseconds(selVS.Offset)
+ 		selRange := durationMilliseconds(sel.Range)
+@@ -2835,9 +2848,14 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 			seriesDropName := dropName || inputDropName
+ 
+ 			metric := selVS.Series[i].Labels()
+-			if !ev.enableDelayedNameRemoval && seriesDropName {
++			switch {
++			case sum != nil:
++				metric = sum.input[i].metric
++			case !ev.enableDelayedNameRemoval && seriesDropName:
+ 				metric = metric.DropReserved(schema.IsMetadataLabel)
+ 			}
++			floatCount := 0
++			outputFloats = outputFloats[:0]
+ 			ss := Series{
+ 				Metric:   metric,
+ 				DropName: seriesDropName,
+@@ -2913,11 +2931,18 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 				enh.Out = outVec[:0]
+ 				if len(outVec) > 0 {
+ 					if outVec[0].H == nil {
+-						if ss.Floats == nil {
+-							ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
++						floatCount++
++						switch {
++						case sum != nil:
++							sum.add(sum.input[i].group, step, outVec[0].F)
++						case reuseOutput:
++							outputFloats = append(outputFloats, FPoint{F: outVec[0].F, T: ts})
++						default:
++							if ss.Floats == nil {
++								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
++							}
++							ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
+ 						}
+-
+-						ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
+ 					} else {
+ 						if ss.Histograms == nil {
+ 							ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
+@@ -2930,19 +2955,25 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 			}
+ 			histSamples := totalHPointSize(ss.Histograms)
+ 
+-			if len(ss.Floats)+histSamples > 0 {
+-				if ev.currentSamples+len(ss.Floats)+histSamples > ev.maxSamples {
++			if floatCount+histSamples > 0 {
++				if ev.currentSamples+floatCount+histSamples > ev.maxSamples {
+ 					ev.error(ErrTooManySamples(env))
+ 				}
++				if len(outputFloats) > 0 {
++					ss.Floats = append(ev.getFPointSlice(floatCount), outputFloats...)
++				}
+ 				mat = append(mat, ss)
+ 				prevSS = &mat[len(mat)-1]
+-				ev.currentSamples += len(ss.Floats) + histSamples
++				ev.currentSamples += floatCount + histSamples
++			}
++			if sum != nil {
++				sum.finishSeries(ev, i, floatCount)
+ 			}
+ 			ev.samplesStats.UpdatePeak(ev.currentSamples)
+ 
+ 			if e.Func.Name == "rate" || e.Func.Name == "increase" {
+ 				metricName := inMatrix[0].Metric.Get(labels.MetricName)
+-				if metricName != "" && len(ss.Floats) > 0 {
++				if metricName != "" && floatCount > 0 {
+ 					if ev.enableTypeAndUnitLabels {
+ 						// When type-and-unit-labels feature is enabled, check __type__ label
+ 						typeLabel := inMatrix[0].Metric.Get("__type__")
+diff --git a/vendor/github.com/prometheus/prometheus/promql/range_sum.go b/vendor/github.com/prometheus/prometheus/promql/range_sum.go
+new file mode 100644
+index 0000000..78bc66f
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/range_sum.go
+@@ -0,0 +1,173 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++
++package promql
++
++import (
++	"context"
++	"slices"
++
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/promql/parser"
++	"github.com/prometheus/prometheus/schema"
++	"github.com/prometheus/prometheus/storage"
++	"github.com/prometheus/prometheus/util/kahansum"
++)
++
++type rangeSum struct {
++	agg    *parser.AggregateExpr
++	call   *parser.Call
++	input  []rangeSumInput
++	groups []*rangeSumGroup
++	free   [][]rangeSumPoint
++	steps  int
++	enh    EvalNodeHelper
++}
++
++type rangeSumInput struct {
++	metric labels.Labels
++	group  *rangeSumGroup
++}
++
++type rangeSumGroup struct {
++	output      Series
++	points      []rangeSumPoint
++	last, order int
++}
++
++type rangeSumPoint struct {
++	value, correction float64
++	seen              bool
++}
++
++func (ev *evaluator) planRangeSum(agg *parser.AggregateExpr) *rangeSum {
++	if !ev.strictCompatibility || !ev.inSubquery || ev.disableRangeFastPaths || ev.enableDelayedNameRemoval || ev.useStartTimestamps ||
++		agg.Op != parser.SUM || agg.Without || len(agg.Grouping) == 0 {
++		return nil
++	}
++	expr := agg.Expr
++	unwrapParenExpr(&expr)
++	call, ok := expr.(*parser.Call)
++	if !ok || call.Func.Name != "increase" {
++		return nil
++	}
++	selector, ok := call.Args[0].(*parser.MatrixSelector)
++	if !ok {
++		return nil
++	}
++	vs, ok := selector.VectorSelector.(*parser.VectorSelector)
++	if !ok || vs.Timestamp != nil || vs.Anchored || vs.Smoothed {
++		return nil
++	}
++	return &rangeSum{agg: agg, call: call}
++}
++
++// A float-only series can be evaluated once and folded into its group's grid
++// in selector order. The ordinary call metadata follows the same order when
++// the labels are unique after removing the metric schema.
++func (ev *evaluator) prepareRangeSum(ctx context.Context, call *parser.Call, series []storage.Series, steps int) *rangeSum {
++	sum := ev.rangeSum
++	if sum == nil || sum.call != call || steps < 2 || len(series) < 2 {
++		return nil
++	}
++	input := make([]rangeSumInput, len(series))
++	seen := make(map[uint64]struct{}, len(series))
++	groups := make(map[uint64]*rangeSumGroup)
++	var ordered []*rangeSumGroup
++	buf := make([]byte, 0, 1024)
++	for i, s := range series {
++		if i%256 == 0 {
++			if err := contextDone(ctx, "expression evaluation"); err != nil {
++				ev.error(err)
++			}
++		}
++		floats, ok := s.(interface{ FloatOnly() bool })
++		if !ok || !floats.FloatOnly() {
++			return nil
++		}
++		metric := s.Labels().DropReserved(schema.IsMetadataLabel)
++		hash := metric.Hash()
++		if _, ok := seen[hash]; ok {
++			return nil
++		}
++		seen[hash] = struct{}{}
++		var key uint64
++		key, buf = generateGroupingKey(metric, sum.agg.Grouping, false, buf)
++		group := groups[key]
++		if group == nil {
++			group = &rangeSumGroup{output: Series{DropName: true}}
++			groups[key] = group
++			ordered = append(ordered, group)
++		}
++		group.last = i
++		input[i] = rangeSumInput{metric: metric, group: group}
++	}
++	// A nearly one-to-one aggregation would allocate a grid for each input.
++	// Keep the fallback for that shape and for particularly large grids.
++	if len(groups) > len(series)/2 || len(groups) > (16<<20)/steps {
++		return nil
++	}
++	sum.input, sum.groups, sum.steps = input, ordered, steps
++	return sum
++}
++
++func (s *rangeSum) add(group *rangeSumGroup, step int, value float64) {
++	if group.points == nil {
++		if n := len(s.free); n != 0 {
++			group.points = s.free[n-1]
++			s.free = s.free[:n-1]
++		} else {
++			group.points = make([]rangeSumPoint, s.steps)
++		}
++	}
++	p := &group.points[step]
++	if p.seen {
++		p.value, p.correction = kahansum.Inc(value, p.value, p.correction)
++	} else {
++		*p = rangeSumPoint{value: value, seen: true}
++	}
++}
++
++func (s *rangeSum) finishSeries(ev *evaluator, i, count int) {
++	group := s.input[i].group
++	if count > 0 {
++		group.order = i
++	}
++	if group.last != i || group.points == nil {
++		return
++	}
++	// The last contributor may precede the last header if that series is empty.
++	group.output.Metric = generateGroupingLabels(&s.enh, s.input[group.order].metric, false, s.agg.Grouping)
++	n := 0
++	for _, p := range group.points {
++		if p.seen {
++			n++
++		}
++	}
++	for step, p := range group.points {
++		if p.seen {
++			ev.addToSeries(&group.output, ev.startTimestamp+int64(step)*ev.interval, p.value+p.correction, nil, n)
++		}
++	}
++	clear(group.points)
++	s.free = append(s.free, group.points)
++	group.points = nil
++}
++
++func (s *rangeSum) result(ctx context.Context, ev *evaluator) Matrix {
++	if err := contextDone(ctx, "expression evaluation"); err != nil {
++		ev.error(err)
++	}
++	slices.SortFunc(s.groups, func(a, b *rangeSumGroup) int { return a.order - b.order })
++	result := make(Matrix, 0, len(s.groups))
++	for _, group := range s.groups {
++		if len(group.output.Floats) != 0 {
++			result = append(result, group.output)
++		}
++	}
++	return result
++}

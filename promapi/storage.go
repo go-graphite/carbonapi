@@ -229,6 +229,17 @@ func (s *series) Labels() labels.Labels { return s.labels }
 // Each evaluator owns its iterator over the immutable selected samples.
 func (*series) ConcurrentIterators() bool { return true }
 
+// FloatOnly reports whether the range evaluator can use a float accumulator.
+// The chunk encoding accepted here carries floats only.
+func (s *series) FloatOnly() bool {
+	for _, sample := range s.samples {
+		if sample.Histogram != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *series) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
 	if len(s.xorChunks) != 0 {
 		it, ok := reuse.(*xorIterator)

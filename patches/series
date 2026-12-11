@@ -12,3 +12,8 @@ prometheus-match-order.patch
 prometheus-series-conflicts.patch
 prometheus-subquery-and-join-metadata.patch
 prometheus-range-ordinals.patch
+prometheus-float-window-resets.patch
+prometheus-fpoint-size-pool.patch
+prometheus-instant-group-order.patch
+prometheus-empty-binary-metadata.patch
+prometheus-subquery-range-sum.patch
