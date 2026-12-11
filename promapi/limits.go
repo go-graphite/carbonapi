@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/prometheus/promql"
@@ -97,17 +99,61 @@ func exceededQueryLimit(name, id string, limit any) error {
 		"the query exceeded the %s limit (limit: %v) (err-mimir-%s)", name, limit, id)}
 }
 
-func queryResultLimit(w http.ResponseWriter, r *http.Request, frontend bool) (int, bool) {
-	// The frontend forwards only the parameters in its query request model.
+type resultLimitValidation struct {
+	direct   func(string) (int, error)
+	frontend func(string) (int, error)
+}
+
+var (
+	// The frontend's PromQL request model omits limit.
+	queryResultLimits     = resultLimitValidation{direct: parseResultLimit}
+	discoveryResultLimits = resultLimitValidation{direct: parseResultLimit, frontend: parseFrontendDiscoveryLimit}
+)
+
+func (v resultLimitValidation) read(w http.ResponseWriter, r *http.Request, frontend bool) (int, bool) {
+	parse := v.direct
 	if frontend {
+		parse = v.frontend
+	}
+	if parse == nil {
 		return 0, true
 	}
-	limit, err := parseLimit(r.Form.Get("limit"))
+	limit, err := parse(r.Form.Get("limit"))
 	if err != nil {
-		writeInvalidParam(w, "limit", err)
+		writeError(w, http.StatusBadRequest, "bad_data", err)
 		return 0, false
 	}
 	return limit, true
+}
+
+func parseResultLimit(s string) (int, error) {
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, invalidParam("limit", err)
+	}
+	if n < 0 {
+		return 0, invalidParam("limit", errors.New("limit must be non-negative"))
+	}
+	return n, nil
+}
+
+func parseFrontendDiscoveryLimit(s string) (int, error) {
+	// Mimir validates the frontend request as uint64 before forwarding it
+	// to the querier, whose result limit is a signed int.
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("limit parameter must be greater than or equal to 0, got %s", s)
+	}
+	if n > math.MaxInt {
+		return parseResultLimit(strconv.FormatUint(n, 10))
+	}
+	return int(n), nil
 }
 
 func (a *API) queryOptions(w http.ResponseWriter, r *http.Request, frontend bool) (context.Context, context.CancelFunc, promql.QueryOpts) {

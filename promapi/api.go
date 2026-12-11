@@ -171,7 +171,7 @@ func (a *API) serveQuery(w http.ResponseWriter, r *http.Request, frontend, range
 }
 
 func (a *API) queryInstant(w http.ResponseWriter, r *http.Request, tenant string, frontend bool) {
-	limit, ok := queryResultLimit(w, r, frontend)
+	limit, ok := queryResultLimits.read(w, r, frontend)
 	if !ok {
 		return
 	}
@@ -253,17 +253,6 @@ func (a *API) authorizedTenant(r *http.Request) (string, bool) {
 	return values[0], ok
 }
 
-func parseLimit(s string) (int, error) {
-	if s == "" {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(s)
-	if err == nil && n < 0 {
-		err = errors.New("limit must be non-negative")
-	}
-	return n, err
-}
-
 func parseTime(s string, fallback time.Time) (time.Time, error) {
 	if s == "" {
 		return fallback, nil
@@ -332,8 +321,12 @@ func invalidParam(name string, err error) error {
 }
 
 func writeError(w http.ResponseWriter, code int, kind string, err error) {
+	writeErrorWithContentType(w, code, kind, err, "application/json")
+}
+
+func writeErrorWithContentType(w http.ResponseWriter, code int, kind string, err error, contentType string) {
 	body, _ := json.Marshal(response{Status: "error", ErrorType: kind, Error: err.Error()})
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
 }

@@ -171,7 +171,7 @@ func TestQueryAdmissionWire(t *testing.T) {
 }
 
 func TestDiscoveryAdmissionUsesActualTenants(t *testing.T) {
-	a, _ := schedulingAPI(t, QueryLimits{}, FrontendOptions{Admission: AdmissionOptions{MaxConcurrentQueriesPerTenant: 1}})
+	a, mux := schedulingAPI(t, QueryLimits{}, FrontendOptions{Admission: AdmissionOptions{MaxConcurrentQueriesPerTenant: 1}})
 	release, err := a.admission.acquire(t.Context(), "beta")
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestDiscoveryAdmissionUsesActualTenants(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/series?match%5B%5D=demo_temperature_celsius", nil)
 	r.Header.Set(TenantHeader, "alpha|beta")
-	a.series(w, r)
+	mux.ServeHTTP(w, r)
 	if w.Code != http.StatusTooManyRequests || w.Body.String() != "too many outstanding requests" {
 		t.Fatalf("federation bypassed beta's cap: %d %s", w.Code, w.Body)
 	}

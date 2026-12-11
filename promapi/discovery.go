@@ -66,26 +66,23 @@ func (a *API) RegisterDiscovery(mux *http.ServeMux, prefix string) {
 	for _, mount := range []string{"", "/prometheus"} {
 		base := prefix + mount + "/api/v1/"
 		frontend := mount != ""
-		mux.HandleFunc(base+"labels", querierHTTP(a.labelNames, querierPolicy{discovery: true, frontend: frontend}))
-		mux.HandleFunc(base+"label/{name}/values", querierHTTP(a.labelValues, querierPolicy{discovery: true, getOnly: true, frontend: frontend}))
-		mux.HandleFunc(base+"series", querierHTTP(a.series, querierPolicy{discovery: true, frontend: frontend}))
+		for _, route := range []struct {
+			pattern, path string
+		}{
+			{"labels", labelNamesPath},
+			{"label/{name}/values", labelValuesPath},
+			{"series", selectPath},
+		} {
+			policy := querierPolicy{discovery: true, getOnly: route.path == labelValuesPath, frontend: frontend}
+			mux.HandleFunc(base+route.pattern, querierHTTP(func(w http.ResponseWriter, r *http.Request) {
+				a.discover(w, r, route.path, frontend)
+			}, policy))
+		}
 	}
 	mux.HandleFunc(prefix+"/api/v1/user_stats", frontendHTTP(a.userStats, true))
 }
 
-func (a *API) labelNames(w http.ResponseWriter, r *http.Request) {
-	a.discover(w, r, labelNamesPath)
-}
-
-func (a *API) labelValues(w http.ResponseWriter, r *http.Request) {
-	a.discover(w, r, labelValuesPath)
-}
-
-func (a *API) series(w http.ResponseWriter, r *http.Request) {
-	a.discover(w, r, selectPath)
-}
-
-func (a *API) discover(w http.ResponseWriter, r *http.Request, path string) {
+func (a *API) discover(w http.ResponseWriter, r *http.Request, path string, frontend bool) {
 	allow := "GET, POST"
 	if path == labelValuesPath {
 		allow = "GET"
@@ -117,9 +114,8 @@ func (a *API) discover(w http.ResponseWriter, r *http.Request, path string) {
 		writeError(w, http.StatusBadRequest, "bad_data", errors.New("no match[] parameter provided"))
 		return
 	}
-	limit, err := parseLimit(r.Form.Get("limit"))
-	if err != nil {
-		writeInvalidParam(w, "limit", err)
+	limit, ok := discoveryResultLimits.read(w, r, frontend)
+	if !ok {
 		return
 	}
 	start, err := parseDiscoveryTime(r, "start", discoveryMinTime)
