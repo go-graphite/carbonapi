@@ -22,6 +22,7 @@ func (e *responseSizeError) Error() string {
 // Count the wire fields so enforcing the limit needs no second copy of a result.
 func queryResponseSize(value parser.Value, warnings, infos []string) int64 {
 	var data int64
+	var hist []byte
 	switch v := value.(type) {
 	case promql.Matrix:
 		for _, series := range v {
@@ -29,11 +30,25 @@ func queryResponseSize(value parser.Value, warnings, infos []string) int64 {
 			for _, point := range series.Floats {
 				n += responseFieldSize(responseIntSize(point.T) + responseFloatSize(point.F))
 			}
+			for _, point := range series.Histograms {
+				size := responseIntSize(point.T)
+				if point.H != nil {
+					hist = appendProtoHistogram(hist[:0], point.H)
+					size += responseFieldSize(int64(len(hist)))
+				}
+				n += responseFieldSize(size)
+			}
 			data += responseFieldSize(n)
 		}
 	case promql.Vector:
 		for _, sample := range v {
-			n := responseLabelsSize(sample.Metric) + responseIntSize(sample.T) + responseFloatSize(sample.F)
+			n := responseLabelsSize(sample.Metric) + responseIntSize(sample.T)
+			if sample.H == nil {
+				n += responseFloatSize(sample.F)
+			} else {
+				hist = appendProtoHistogram(hist[:0], sample.H)
+				n += responseFieldSize(int64(len(hist)))
+			}
 			data += responseFieldSize(n)
 		}
 	case promql.Scalar:
@@ -51,7 +66,7 @@ func queryResponseSize(value parser.Value, warnings, infos []string) int64 {
 		}
 	}
 	// The worker message also includes HTTP 200 and two response headers.
-	contentType := responseFieldSize(int64(len("Content-Type"))) + responseFieldSize(int64(len("application/vnd.mimir.queryresponse+protobuf")))
+	contentType := responseFieldSize(int64(len("Content-Type"))) + responseFieldSize(int64(len(mimirQueryProtobuf)))
 	vary := responseFieldSize(int64(len("Vary"))) + responseFieldSize(int64(len("Origin")))
 	return 3 + responseFieldSize(contentType) + responseFieldSize(vary) + responseFieldSize(body)
 }

@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-graphite/carbonapi/zipper/types"
@@ -130,7 +131,7 @@ func (a *API) query(w http.ResponseWriter, r *http.Request, frontend bool) {
 		return
 	}
 	result := query.Exec(ctx)
-	a.writeQueryResult(w, result, expression, limit, frontend, frontend)
+	a.writeQueryResult(w, result, expression, limit, negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ",")), frontend, frontend)
 }
 
 func (a *API) parseQueryForm(w http.ResponseWriter, r *http.Request) (string, bool) {
