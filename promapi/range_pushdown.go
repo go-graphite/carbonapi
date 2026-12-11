@@ -3,6 +3,7 @@ package promapi
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -98,14 +99,17 @@ func (d *selectDemand) rangeRequest(req promwire.SelectRequest, hints *storage.S
 
 type pushedRangeSet struct {
 	seriesSet
-	rows         []storage.Series
-	grouped      bool
-	sourceSeries int
+	rows          []storage.Series
+	grouped       bool
+	sourceSeries  int
+	rateInfoNames []string
 }
 
 func (s *pushedRangeSet) RangePushdown() (planned, grouped, pushed bool, sourceSeries int) {
 	return true, s.grouped, true, s.sourceSeries
 }
+
+func (s *pushedRangeSet) RangeRateInfoNames() []string { return s.rateInfoNames }
 
 func (s *pushedRangeSet) Next() bool {
 	if s.i == len(s.rows) {
@@ -160,9 +164,10 @@ func (s *rangeResultSeries) RangeGroupConstantGrid() (start, step int64, value f
 var errInvalidRangeResult = errors.New("invalid Select range result")
 
 // A nil set and nil error means the ordinary response was consumed by visit.
-func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, required selectCapabilities, visit func(promwire.Series) error) (*pushedRangeSet, error) {
+func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, required selectCapabilities, key *[ed25519.PublicKeySize]byte, visit func(promwire.Series) error) (*pushedRangeSet, error) {
 	set := &pushedRangeSet{grouped: req.Aggregate.Op != promwire.AggregateNone}
 	var declined bool
+	var info *signedRangeRateInfo
 	var advertised selectCapabilities
 	const ordinaryCapabilities = selectAlignedBounds | selectSourceSeries
 	inspect := func(header http.Header) error {
@@ -193,6 +198,11 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 			samples, samplesErr := strconv.Atoi(fields[1])
 			if seriesErr == nil && samplesErr == nil && series >= 0 && samples >= 0 {
 				set.sourceSeries = series
+				if req.Range.RateInfo {
+					var err error
+					info, err = readSignedRangeRateInfo(header, req, series, samples)
+					return err
+				}
 				return nil
 			}
 		}
@@ -226,6 +236,12 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 			if err != nil {
 				return err
 			}
+			if info != nil {
+				it, err = info.addRow(ctx, s, it)
+				if err != nil {
+					return err
+				}
+			}
 			seen[key] = struct{}{}
 			set.rows = append(set.rows, s)
 			return nil
@@ -237,6 +253,13 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 	if declined {
 		b.learnSelectCapabilities(advertised, ordinaryCapabilities)
 		return nil, nil
+	}
+	if info != nil {
+		if key == nil || !ed25519.Verify(key[:], info.hash.Sum(nil), info.signature) ||
+			!set.grouped && len(set.rows) != set.sourceSeries {
+			return nil, errInvalidRangeRateInfo
+		}
+		set.rateInfoNames = info.names
 	}
 	if !set.grouped {
 		slices.SortFunc(set.rows, func(a, b storage.Series) int { return labels.Compare(a.Labels(), b.Labels()) })

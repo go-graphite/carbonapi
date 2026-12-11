@@ -137,7 +137,9 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			if b.selectCapabilities()&capability != 0 {
 				ordinary, required := b.applySelectCapabilities(req, *alignedStart)
 				if offer, ok := rangeDemand.rangeRequest(ordinary, hints); ok {
-					set, err := b.selectRange(ctx, offer, required, func(row promwire.Series) error {
+					key := b.rangeRateInfoKey(offer.Range.Function, matchers)
+					offer.Range.RateInfo = key != nil
+					set, err := b.selectRange(ctx, offer, required, key, func(row promwire.Series) error {
 						return visit(row, required&selectSourceSeries != 0)
 					})
 					if err == nil {
@@ -149,13 +151,16 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 					if ctx.Err() != nil {
 						return storage.ErrSeriesSet(ctx.Err())
 					}
+					declinedRange = capability
+					if errors.Is(err, errInvalidRangeRateInfo) {
+						declinedRange = selectRangeRateInfo
+					}
 					if !errors.Is(err, errSelectCapabilityDeclined) {
-						b.capabilities.And(^uint32(capability))
+						b.capabilities.And(^uint32(declinedRange))
 					}
 					// Discard any ordinary rows decoded before a bad frame.
 					clear(positions)
 					all, count = nil, 0
-					declinedRange = capability
 				}
 			}
 		}

@@ -111,6 +111,15 @@ func (ev *evaluator) evalPushedRange(ctx context.Context, expr parser.Expr, grou
 	} else if mat.ContainsSameLabelset() {
 		ev.errorf("vector cannot contain metrics with the same labelset")
 	}
+	// The transport verified these names against the complete evaluated
+	// grid. Emit them here, in the same expression order as local evaluation,
+	// even when an earlier metadata pass already expanded the selector.
+	if info, ok := plan.(interface{ RangeRateInfoNames() []string }); ok {
+		pos := expr.(*parser.Call).Args[0].PositionRange()
+		for _, name := range info.RangeRateInfoNames() {
+			warnings.Add(annotations.NewPossibleNonCounterInfo(name, pos))
+		}
+	}
 	ev.samplesStats.UpdatePeak(ev.currentSamples)
 	return mat, warnings, true
 }

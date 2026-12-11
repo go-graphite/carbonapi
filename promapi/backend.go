@@ -3,6 +3,8 @@ package promapi
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +21,7 @@ type backend struct {
 	url          string
 	client       *http.Client
 	capabilities *atomic.Uint32
+	rangeKey     *atomic.Pointer[[ed25519.PublicKeySize]byte]
 	cacheIndex   int
 }
 
@@ -51,7 +54,10 @@ func selectBackends(urls []string, groups []types.BackendServer) ([]backend, err
 		if client == nil {
 			return nil, fmt.Errorf("prometheus backend %q matches multiple upstreams", base)
 		}
-		backends = append(backends, backend{url: base, client: client, capabilities: new(atomic.Uint32), cacheIndex: len(backends)})
+		backends = append(backends, backend{
+			url: base, client: client, capabilities: new(atomic.Uint32),
+			rangeKey: new(atomic.Pointer[[ed25519.PublicKeySize]byte]), cacheIndex: len(backends),
+		})
 	}
 	return backends, nil
 }
@@ -78,8 +84,9 @@ const (
 	selectSourceSeries
 	selectRangePushdown
 	selectRangeGroups
+	selectRangeRateInfo
 
-	selectRangeCapabilities = selectRangePushdown | selectRangeGroups
+	selectRangeCapabilities = selectRangePushdown | selectRangeGroups | selectRangeRateInfo
 	selectAllCapabilities   = selectAlignedBounds | selectSourceSeries | selectRangeCapabilities
 )
 
@@ -98,6 +105,8 @@ func advertisedSelectCapabilities(header http.Header) selectCapabilities {
 				caps |= selectRangePushdown
 			case "range-groups":
 				caps |= selectRangeGroups
+			case "range-rate-info":
+				caps |= selectRangeRateInfo
 			}
 		}
 	}
@@ -242,6 +251,17 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 		return errors.New("unexpected select response content type")
 	}
 	if learn != 0 && b.capabilities != nil {
+		if learn&selectRangeRateInfo != 0 && advertised&selectRangeRateInfo != 0 {
+			keys := resp.Header.Values(selectRangePublicKeyHeader)
+			var key [ed25519.PublicKeySize]byte
+			if b.rangeKey == nil || len(keys) != 1 || len(keys[0]) != hex.EncodedLen(len(key)) {
+				advertised &^= selectRangeRateInfo
+			} else if _, err := hex.Decode(key[:], []byte(keys[0])); err != nil {
+				advertised &^= selectRangeRateInfo
+			} else {
+				b.rangeKey.Store(&key)
+			}
+		}
 		b.learnSelectCapabilities(advertised, learn)
 	}
 	if inspect != nil {
