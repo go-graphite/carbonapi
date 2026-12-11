@@ -23,7 +23,7 @@ func TestPrometheusConfig(t *testing.T) {
 	empty := ""
 	SetUpViper(zap.NewNop(), &empty, true, "CARBONAPI_TEST")
 	if Config.Prometheus.Enabled || Config.Prometheus.SplitQueriesByInterval != 0 || Config.Prometheus.Discovery != (promapi.DiscoveryOptions{}) ||
-		Config.Prometheus.QueryLimits != (promapi.QueryLimits{}) {
+		Config.Prometheus.QueryLimits != (promapi.QueryLimits{}) || Config.Prometheus.Frontend != (promapi.FrontendOptions{}) {
 		t.Fatal("unexpected default Prometheus settings")
 	}
 
@@ -33,7 +33,34 @@ func TestPrometheusConfig(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "carbonapi.yaml")
-	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n  split_queries_by_interval: 6h\n  max_query_lookback: 720h\n  max_series_query_limit: 100\n  tenant_federation_max_tenants: 2\n  query_timeout: 30s\n  max_samples_per_query: 1000\n  max_fetched_series_per_query: 50\n  max_points_per_query: 200\n  max_query_length: 2h\n  max_total_query_length: 4h\n  max_partial_query_length: 1h\n")
+	data := []byte(`prometheus:
+  enabled: true
+  backends: ['https://store.example.org']
+  allowed_tenants: ['demo']
+  split_queries_by_interval: 6h
+  max_query_lookback: 720h
+  max_series_query_limit: 100
+  tenant_federation_max_tenants: 2
+  query_timeout: 30s
+  max_samples_per_query: 1000
+  max_fetched_series_per_query: 50
+  max_points_per_query: 200
+  max_query_length: 2h
+  max_total_query_length: 4h
+  max_partial_query_length: 1h
+  max_query_expression_size_bytes: 4096
+  admission:
+    max_concurrent_queries: 16
+    max_concurrent_queries_per_tenant: 4
+    max_queued_queries: 64
+    max_queued_queries_per_tenant: 16
+  coalesce:
+    max_inflight: 16
+    max_response_bytes: 65536
+  parse_cache:
+    max_entries: 128
+    max_bytes: 1048576
+`)
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -42,8 +69,15 @@ func TestPrometheusConfig(t *testing.T) {
 		Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}, SplitQueriesByInterval: 6 * time.Hour,
 		Discovery: promapi.DiscoveryOptions{MaxQueryLookback: 720 * time.Hour, MaxSeriesQueryLimit: 100, TenantFederationMaxTenants: 2},
 		QueryLimits: promapi.QueryLimits{
-			Timeout: 30 * time.Second, MaxSamples: 1000, MaxFetchedSeries: 50, MaxPoints: 200,
+			MaxExpressionBytes: 4096, Timeout: 30 * time.Second, MaxSamples: 1000, MaxFetchedSeries: 50, MaxPoints: 200,
 			MaxLength: 2 * time.Hour, MaxTotalLength: 4 * time.Hour, MaxPartialLength: time.Hour,
+		},
+		Frontend: promapi.FrontendOptions{
+			Admission: promapi.AdmissionOptions{
+				MaxConcurrentQueries: 16, MaxConcurrentQueriesPerTenant: 4, MaxQueuedQueries: 64, MaxQueuedQueriesPerTenant: 16,
+			},
+			Coalesce:   promapi.CoalesceOptions{MaxInflight: 16, MaxResponseBytes: 65536},
+			ParseCache: promapi.ParseCacheOptions{MaxEntries: 128, MaxBytes: 1048576},
 		},
 	}
 	if !reflect.DeepEqual(Config.Prometheus, want) {
@@ -110,5 +144,32 @@ func TestPrometheusDiscoverySettings(t *testing.T) {
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("accepted invalid discovery options %+v", opts)
 		}
+	}
+}
+
+func TestPrometheusFrontendBudgetValidation(t *testing.T) {
+	cfg := PrometheusConfig{
+		Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"},
+	}
+	for name, opt := range map[string]promapi.FrontendOptions{
+		"negative workers":               {Admission: promapi.AdmissionOptions{MaxConcurrentQueries: -1}},
+		"unbounded workers with a queue": {Admission: promapi.AdmissionOptions{MaxQueuedQueries: 1}},
+		"tenant queue above process queue": {Admission: promapi.AdmissionOptions{
+			MaxConcurrentQueries: 1, MaxQueuedQueries: 1, MaxQueuedQueriesPerTenant: 2,
+		}},
+		"missing coalescing byte cap":   {Coalesce: promapi.CoalesceOptions{MaxInflight: 1}},
+		"missing parse cache entry cap": {ParseCache: promapi.ParseCacheOptions{MaxBytes: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg.Frontend = opt
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("accepted incomplete or negative frontend budgets")
+			}
+		})
+	}
+	cfg.Frontend = promapi.FrontendOptions{}
+	cfg.QueryLimits.MaxExpressionBytes = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted a negative expression size limit")
 	}
 }

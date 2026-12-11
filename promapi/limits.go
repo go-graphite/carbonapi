@@ -14,17 +14,18 @@ import (
 // QueryLimits sets ceilings for Prometheus requests. Zero uses the existing
 // engine defaults for timeout and samples and disables the other ceilings.
 type QueryLimits struct {
-	Timeout          time.Duration `mapstructure:"query_timeout"`
-	MaxSamples       int           `mapstructure:"max_samples_per_query"`
-	MaxFetchedSeries int           `mapstructure:"max_fetched_series_per_query"`
-	MaxPoints        int           `mapstructure:"max_points_per_query"`
-	MaxLength        time.Duration `mapstructure:"max_query_length"`
-	MaxTotalLength   time.Duration `mapstructure:"max_total_query_length"`
-	MaxPartialLength time.Duration `mapstructure:"max_partial_query_length"`
+	MaxExpressionBytes int           `mapstructure:"max_query_expression_size_bytes"`
+	Timeout            time.Duration `mapstructure:"query_timeout"`
+	MaxSamples         int           `mapstructure:"max_samples_per_query"`
+	MaxFetchedSeries   int           `mapstructure:"max_fetched_series_per_query"`
+	MaxPoints          int           `mapstructure:"max_points_per_query"`
+	MaxLength          time.Duration `mapstructure:"max_query_length"`
+	MaxTotalLength     time.Duration `mapstructure:"max_total_query_length"`
+	MaxPartialLength   time.Duration `mapstructure:"max_partial_query_length"`
 }
 
 func (l QueryLimits) Validate() error {
-	if l.Timeout < 0 || l.MaxSamples < 0 || l.MaxFetchedSeries < 0 || l.MaxPoints < 0 ||
+	if l.MaxExpressionBytes < 0 || l.Timeout < 0 || l.MaxSamples < 0 || l.MaxFetchedSeries < 0 || l.MaxPoints < 0 ||
 		l.MaxLength < 0 || l.MaxTotalLength < 0 || l.MaxPartialLength < 0 {
 		return errors.New("Prometheus query limits must be non-negative")
 	}

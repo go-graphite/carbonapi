@@ -17,7 +17,7 @@ func RegisterPrometheus(mux *http.ServeMux, prefix string, cfg config.Prometheus
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	api, err := promapi.NewWithQueryLimits(cfg.Backends, cfg.AllowedTenants, groups, cfg.SplitQueriesByInterval, cfg.Discovery, cfg.QueryLimits)
+	api, err := promapi.NewWithFrontendOptions(cfg.Backends, cfg.AllowedTenants, groups, cfg.SplitQueriesByInterval, cfg.Discovery, cfg.QueryLimits, cfg.Frontend)
 	if err != nil {
 		return err
 	}

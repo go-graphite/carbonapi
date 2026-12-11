@@ -207,7 +207,9 @@ func discoveryMatchers(values []string) ([][]*labels.Matcher, error) {
 	return out, nil
 }
 
-func (q discoveryQuery) forEachRequest(ctx context.Context, visit func(promwire.SelectRequest) error) error {
+type discoveryAdmissionError struct{ error }
+
+func (a *API) forEachDiscoveryRequest(ctx context.Context, q discoveryQuery, visit func(promwire.SelectRequest) error) error {
 	if q.start > q.end {
 		return nil
 	}
@@ -229,7 +231,17 @@ func (q discoveryQuery) forEachRequest(ctx context.Context, visit func(promwire.
 				return err
 			}
 			req.Tenant = tenant
-			if err := visit(req); err != nil {
+			// A federated request acquires capacity for each actual tenant.
+			// Overlapping federation scopes then use the same tenant cap.
+			release, err := a.admission.acquire(ctx, tenant)
+			if err != nil {
+				return discoveryAdmissionError{err}
+			}
+			err = func() error {
+				defer release()
+				return visit(req)
+			}()
+			if err != nil {
 				return err
 			}
 		}
@@ -239,7 +251,7 @@ func (q discoveryQuery) forEachRequest(ctx context.Context, visit func(promwire.
 
 func (a *API) writeSeries(w http.ResponseWriter, ctx context.Context, q discoveryQuery, limit int) {
 	sets := make(map[string]labels.Labels)
-	err := q.forEachRequest(ctx, func(req promwire.SelectRequest) error {
+	err := a.forEachDiscoveryRequest(ctx, q, func(req promwire.SelectRequest) error {
 		req.LabelsOnly = true
 		for _, b := range a.backends {
 			err := b.selectSeries(ctx, req, func(in promwire.Series) error {
@@ -294,7 +306,7 @@ func (a *API) writeSeries(w http.ResponseWriter, ctx context.Context, q discover
 
 func (a *API) writeLabels(w http.ResponseWriter, ctx context.Context, q discoveryQuery, path, name string, limit int) {
 	set := make(map[string]struct{})
-	err := q.forEachRequest(ctx, func(req promwire.SelectRequest) error {
+	err := a.forEachDiscoveryRequest(ctx, q, func(req promwire.SelectRequest) error {
 		req.Label = name
 		if req.FederatedDiscovery {
 			switch name {
@@ -351,6 +363,11 @@ func (e seriesLimitError) Error() string {
 }
 
 func writeDiscoveryError(w http.ResponseWriter, err error) {
+	var admission discoveryAdmissionError
+	if errors.As(err, &admission) {
+		writeAdmissionError(w, admission.error, false)
+		return
+	}
 	var exceeded seriesLimitError
 	var status *selectHTTPError
 	switch {

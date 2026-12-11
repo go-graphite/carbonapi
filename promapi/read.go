@@ -132,6 +132,19 @@ func (a *API) read(w http.ResponseWriter, r *http.Request, frontend bool) {
 			return
 		}
 	}
+	release, err := a.admission.acquire(ctx, tenant)
+	if err != nil {
+		switch {
+		case errors.Is(err, errQueryQueueFull):
+			writeAdmissionError(w, err, false)
+		case errors.Is(err, context.DeadlineExceeded):
+			http.Error(w, queuedQueryTimeout, http.StatusServiceUnavailable)
+		default:
+			writeReadError(w, err)
+		}
+		return
+	}
+	defer release()
 	remaining := a.limits.defaults().MaxSamples
 	q := queryable{tenant: tenant, backends: a.backends, limits: a.limits,
 		remoteRead: true, readSamplesLeft: &remaining}
