@@ -50,7 +50,7 @@ func TestRangeHTTPContract(t *testing.T) {
 		{name: "missing start", method: http.MethodGet, tenant: "demo", param: "start", value: "", status: 400, body: `{"status":"error","errorType":"bad_data","error":"invalid parameter \"start\": cannot parse \"\" to a valid timestamp"}`},
 		{name: "unrepresentable start", method: http.MethodGet, tenant: "demo", param: "start", value: "2500-01-01T00:00:00Z", status: 400, body: `{"status":"error","errorType":"bad_data","error":"invalid parameter \"start\": cannot parse \"2500-01-01T00:00:00Z\" to a valid timestamp"}`},
 		{name: "bad timeout", method: http.MethodPost, tenant: "demo", param: "timeout", value: "later", status: 400, body: `{"status":"error","errorType":"bad_data","error":"invalid parameter \"timeout\": cannot parse \"later\" to a valid duration"}`},
-		{name: "invalid expression type", method: http.MethodGet, tenant: "demo", param: "query", value: "demo_requests_total[1s]", status: 400, body: `{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": invalid expression type \"range vector\" for range query, must be Scalar or instant Vector"}`},
+		{name: "invalid expression type", method: http.MethodGet, tenant: "demo", param: "query", value: "demo_requests_total[1s]", status: 400, body: `{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": query expression produces a range vector, but expression for range queries must produce an instant vector or scalar"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			params := maps.Clone(base)

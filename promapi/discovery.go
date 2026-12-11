@@ -64,12 +64,13 @@ type discoveryQuery struct {
 // paths. Tenant stats belong to the separate, single-tenant intake API.
 func (a *API) RegisterDiscovery(mux *http.ServeMux, prefix string) {
 	for _, mount := range []string{"", "/prometheus"} {
-		base := prefix + mount + "/api/v1"
-		mux.HandleFunc(base+"/labels", a.labelNames)
-		mux.HandleFunc(base+"/label/{name}/values", a.labelValues)
-		mux.HandleFunc(base+"/series", a.series)
+		base := prefix + mount + "/api/v1/"
+		frontend := mount != ""
+		mux.HandleFunc(base+"labels", querierHTTP(a.labelNames, querierPolicy{discovery: true, frontend: frontend}))
+		mux.HandleFunc(base+"label/{name}/values", querierHTTP(a.labelValues, querierPolicy{discovery: true, getOnly: true, frontend: frontend}))
+		mux.HandleFunc(base+"series", querierHTTP(a.series, querierPolicy{discovery: true, frontend: frontend}))
 	}
-	mux.HandleFunc(prefix+"/api/v1/user_stats", a.userStats)
+	mux.HandleFunc(prefix+"/api/v1/user_stats", frontendHTTP(a.userStats, true))
 }
 
 func (a *API) labelNames(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +145,7 @@ func (a *API) discover(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 
-	timeout := maxQueryTime
+	timeout := a.limits.defaults().Timeout
 	if value := r.Form.Get("timeout"); value != "" {
 		requested, err := parseDuration(value)
 		if err != nil {
@@ -358,7 +359,7 @@ func writeDiscoveryError(w http.ResponseWriter, err error) {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeQueryError(w, err)
 	case errors.As(err, &status) && status.code == http.StatusGatewayTimeout &&
-		status.message == "per-tenant limit exceeded: query_timeout (limit: request deadline)":
+		status.message == backendQueryTimeout:
 		writeQueryError(w, context.DeadlineExceeded)
 	case errors.As(err, &status) && (status.code == http.StatusBadRequest || status.code == http.StatusUnprocessableEntity):
 		if limit := backendSeriesLimit(status.message); limit > 0 {
@@ -385,12 +386,17 @@ func backendSeriesLimit(message string) int {
 	return 0
 }
 
+type fetchedSeriesLimitError int
+
+func (e fetchedSeriesLimitError) Error() string {
+	return fmt.Sprintf("the query exceeded the maximum number of series (limit: %d series) (err-mimir-max-series-per-query)."+
+		" Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query."+
+		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-fetched-series-per-query, or contact your service administrator.", int(e))
+}
+
 func fetchedSeriesError(limit int) error {
 	const rpc = "rpc error: code = Code(422) desc = "
-	return fmt.Errorf(rpc+"expand series set: "+rpc+
-		"the query exceeded the maximum number of series (limit: %d series) (err-mimir-max-series-per-query)."+
-		" Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query."+
-		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-fetched-series-per-query, or contact your service administrator.", limit)
+	return errors.New(rpc + "expand series set: " + rpc + fetchedSeriesLimitError(limit).Error())
 }
 
 // Write series labels in label order and with the Prometheus label JSON escaping.

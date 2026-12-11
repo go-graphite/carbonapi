@@ -34,6 +34,7 @@ type API struct {
 	tenants       map[string]struct{}
 	splitInterval time.Duration
 	discovery     DiscoveryOptions
+	limits        QueryLimits
 }
 
 // New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
@@ -48,6 +49,15 @@ func NewWithSplitInterval(urls, tenants []string, groups []types.BackendServer, 
 
 // NewWithOptions configures the optional discovery controls alongside range splitting.
 func NewWithOptions(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions) (*API, error) {
+	return NewWithQueryLimits(urls, tenants, groups, splitInterval, discovery, QueryLimits{})
+}
+
+// NewWithQueryLimits also applies operator-supplied query ceilings.
+func NewWithQueryLimits(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions, limits QueryLimits) (*API, error) {
+	if err := limits.Validate(); err != nil {
+		return nil, err
+	}
+	limits = limits.defaults()
 	if err := discovery.Validate(); err != nil {
 		return nil, err
 	}
@@ -63,51 +73,64 @@ func NewWithOptions(urls, tenants []string, groups []types.BackendServer, splitI
 		allowed[tenant] = struct{}{}
 	}
 	engine := promql.NewEngine(promql.EngineOpts{
-		MaxSamples:               maxSamples,
-		Timeout:                  maxQueryTime,
+		Parser:                   queryParser,
+		MaxSamples:               limits.MaxSamples,
+		Timeout:                  limits.Timeout,
 		LookbackDelta:            defaultLookback,
 		NoStepSubqueryIntervalFn: func(int64) int64 { return time.Minute.Milliseconds() },
 		EnableAtModifier:         true,
 		EnableNegativeOffset:     true,
 	})
-	return &API{engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery}, nil
+	return &API{engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery, limits: limits}, nil
 }
 
 // Query executes a GET or form POST to /api/v1/query.
 func (a *API) Query(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, false)
+}
+
+func (a *API) query(w http.ResponseWriter, r *http.Request, frontend bool) {
 	tenant, ok := a.parseQueryForm(w, r)
 	if !ok {
 		return
 	}
-	limit, err := parseLimit(r.Form.Get("limit"))
-	if err != nil {
-		writeInvalidParam(w, "limit", err)
+	limit, ok := queryResultLimit(w, r, frontend)
+	if !ok {
 		return
 	}
 	ts, err := parseTime(r.Form.Get("time"), time.Now())
 	if err != nil {
-		writeInvalidParam(w, "time", fmt.Errorf("invalid time value for 'time': %w", err))
+		if frontend {
+			err = invalidParam("time", err)
+		} else {
+			err = fmt.Errorf("invalid time value for 'time': %w", err)
+		}
+		writeInvalidParam(w, "time", err)
 		return
 	}
-	ctx, cancel, opts := queryOptions(w, r)
+	ctx, cancel, opts := a.queryOptions(w, r, frontend)
 	if opts == nil {
 		return
 	}
 	defer cancel()
-	expression := r.Form.Get("query")
-	q := queryable{tenant: tenant, backends: a.backends}
+	expression, err := queryExpression(r.Form.Get("query"), frontend)
+	if err != nil {
+		writeInvalidParam(w, "query", err)
+		return
+	}
+	q := queryable{tenant: tenant, backends: a.backends, limits: a.limits}
 	query, err := a.engine.NewInstantQuery(ctx, q, opts, expression, ts)
 	if err != nil {
 		writeInvalidParam(w, "query", err)
 		return
 	}
 	defer query.Close()
-	result := query.Exec(ctx)
-	if result.Err != nil {
-		writeQueryError(w, result.Err)
+	if err := a.limits.validateQuery(query.Statement().(*parser.EvalStmt), !frontend && r.Form.Get("lookback_delta") != ""); err != nil {
+		a.writeEvaluationError(w, err, frontend)
 		return
 	}
-	writeResult(w, result, expression, limit)
+	result := query.Exec(ctx)
+	a.writeQueryResult(w, result, expression, limit, frontend, frontend)
 }
 
 func (a *API) parseQueryForm(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -137,37 +160,6 @@ func parsePrometheusForm(w http.ResponseWriter, r *http.Request) bool {
 
 func writeUnauthorized(w http.ResponseWriter) {
 	writeError(w, http.StatusUnauthorized, "unauthorized", errors.New("tenant is not authorized"))
-}
-
-func queryOptions(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc, promql.QueryOpts) {
-	ctx := r.Context()
-	cancel := func() {}
-	if value := r.Form.Get("timeout"); value != "" {
-		timeout, err := parseDuration(value)
-		if err != nil {
-			writeInvalidParam(w, "timeout", err)
-			cancel()
-			return nil, nil, nil
-		}
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-	}
-	var lookback time.Duration
-	if value := r.Form.Get("lookback_delta"); value != "" {
-		var err error
-		lookback, err = parseDuration(value)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_data", fmt.Errorf("error parsing lookback delta duration: %w", err))
-			cancel()
-			return nil, nil, nil
-		}
-	}
-	// Prometheus rejects an expired request while admitting it for preparation.
-	if err := ctx.Err(); err != nil {
-		writeInvalidParam(w, "query", err)
-		cancel()
-		return nil, nil, nil
-	}
-	return ctx, cancel, promql.NewPrometheusQueryOpts(false, lookback)
 }
 
 func (a *API) authorizedTenant(r *http.Request) (string, bool) {
@@ -233,33 +225,6 @@ type queryData struct {
 	Result     any              `json:"result"`
 }
 
-func writeResult(w http.ResponseWriter, result *promql.Result, expression string, limit int) {
-	d := queryData{ResultType: result.Value.Type(), Result: result.Value}
-	warnings := result.Warnings
-	switch v := result.Value.(type) {
-	case promql.Vector:
-		if limit > 0 && len(v) > limit {
-			v = v[:limit]
-			warnings = warnings.Add(errors.New("results truncated due to limit"))
-		}
-		d.Result = vectorJSON(v)
-	case promql.Matrix:
-		if limit > 0 && len(v) > limit {
-			v = v[:limit]
-			warnings = warnings.Add(errors.New("results truncated due to limit"))
-		}
-		d.Result = matrixJSON(v)
-	}
-	warn, info := warnings.AsStrings(expression, 10, 10)
-	body, err := json.Marshal(response{Status: "success", Data: d, Warnings: warn, Infos: info})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(body)
-}
-
 func writeQueryError(w http.ResponseWriter, err error) {
 	var canceled promql.ErrQueryCanceled
 	var timeout promql.ErrQueryTimeout
@@ -289,4 +254,30 @@ func writeError(w http.ResponseWriter, code int, kind string, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
+}
+
+func writeJSON(w http.ResponseWriter, value response, escapeHTML bool) {
+	w.Header().Set("Content-Type", "application/json")
+	body := &jsonEntityWriter{ResponseWriter: w}
+	encoder := json.NewEncoder(body)
+	encoder.SetEscapeHTML(escapeHTML)
+	if err := encoder.Encode(value); err != nil && !body.started {
+		writeError(w, http.StatusInternalServerError, "internal", err)
+	}
+}
+
+// Encoder writes a single JSON value followed by a newline. Send the value
+// directly, without copying it into another buffer to trim the newline.
+type jsonEntityWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *jsonEntityWriter) Write(p []byte) (int, error) {
+	w.started = true
+	n, err := w.ResponseWriter.Write(p[:len(p)-1])
+	if err == nil && n == len(p)-1 {
+		n++
+	}
+	return n, err
 }

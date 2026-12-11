@@ -1,0 +1,3 @@
+[
+  {"name": "worker response cap", "path": "query_range", "params": {"query": "label_replace(count_values(\"step_num\", vector(time())), \"padding\", \"{{padding}}\", \"\", \"\")", "start": "1000", "end": "11500", "step": "1"}, "method": "POST", "headers": {"X-Scope-OrgID": "demo", "Accept-Encoding": "identity", "Content-Type": "application/x-www-form-urlencoded"}, "status": 413, "body": "{\"status\":\"error\",\"errorType\":\"too_large_entry\",\"error\":\"response larger than the max message size (108654343 vs 104857600)\"}", "responseHeaders": {"content-type": "application/json", "vary": "Accept-Encoding"}, "padding": 10300}
+]

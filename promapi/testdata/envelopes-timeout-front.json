@@ -1,0 +1,3 @@
+[
+  {"name": "runtime timeout", "path": "query", "params": {"query": "sum_over_time(vector(1)[1h:1ms])", "time": "1000.120"}, "method": "GET", "headers": {"X-Scope-OrgID": "demo", "Accept-Encoding": "identity"}, "status": 503, "body": "{\"status\":\"error\",\"errorType\":\"timeout\",\"error\":\"query timed out in query execution\"}", "responseHeaders": {"content-type": "application/json", "vary": "Accept-Encoding"}}
+]

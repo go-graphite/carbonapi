@@ -86,7 +86,7 @@ func (b *rangeSplitBudget) use(samples int) bool {
 }
 
 // splitRange returns nil when the original query must be evaluated whole.
-func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts, expression string, stmt *parser.EvalStmt) *promql.Result {
+func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts, expression string, stmt *parser.EvalStmt, frontend bool) *promql.Result {
 	if a.splitInterval == 0 || stmt.Start.Nanosecond()%int(time.Millisecond) != 0 || stmt.End.Nanosecond()%int(time.Millisecond) != 0 {
 		return nil
 	}
@@ -100,7 +100,7 @@ func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts
 	}
 	// The sum of raw inputs (including repeated lookback samples) and
 	// output points bounds both whole-query limits for the admitted shapes.
-	q.splitBudget = &rangeSplitBudget{remaining: maxSamples, rateMetric: metric}
+	q.splitBudget = &rangeSplitBudget{remaining: a.limits.MaxSamples, rateMetric: metric}
 	byMetric := make(map[string]promql.Series)
 	for _, part := range splits {
 		query, err := a.engine.NewRangeQuery(ctx, q, opts, expression, time.UnixMilli(part.start), time.UnixMilli(part.end), stmt.Interval)
@@ -114,6 +114,12 @@ func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts
 				return nil // Preserve whole-query annotation order and limits.
 			}
 			return result
+		}
+		if frontend {
+			if size := queryResponseSize(result.Value, nil, nil); size >= maxResponseSize {
+				query.Close()
+				return &promql.Result{Err: &responseSizeError{size}}
+			}
 		}
 		matrix := result.Value.(promql.Matrix)
 		if !q.splitBudget.use(matrix.TotalSamples()) {
