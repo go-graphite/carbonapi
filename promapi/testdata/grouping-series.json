@@ -1,0 +1,17 @@
+[
+  {"metric":"demo_group_input","labels":{"id":"1","zone":"a"},"points":[[10500,4],[11000,4]]},
+  {"metric":"demo_group_input","labels":{"id":"2","zone":"b"},"points":[[10500,7],[11000,7]]},
+  {"metric":"demo_group_input","labels":{"id":"3","zone":"a"},"points":[[10500,12],[11000,null]]},
+  {"metric":"demo_join_left","labels":{"id":"1","zone":"a"},"points":[[11000,4]]},
+  {"metric":"demo_join_left","labels":{"id":"2","zone":"b"},"points":[[11000,8]]},
+  {"metric":"demo_join_equal","labels":{"id":"1","zone":"b"},"points":[[11000,4]]},
+  {"metric":"demo_join_equal","labels":{"id":"2","zone":"a"},"points":[[11000,2]]},
+  {"metric":"demo_join_larger","labels":{"id":"1","zone":"b"},"points":[[11000,4]]},
+  {"metric":"demo_join_larger","labels":{"id":"2","zone":"a"},"points":[[11000,2]]},
+  {"metric":"demo_join_larger","labels":{"id":"3","zone":"c"},"points":[[10500,1],[11000,null]]},
+  {"metric":"demo_counter_total","labels":{"id":"1","zone":"a"},"points":[[7000,0],[8000,1],[9000,2],[10000,4],[10500,1],[11000,3],[11500,4],[12000,6]]},
+  {"metric":"demo_counter_total","labels":{"id":"2","zone":"b"},"points":[[7000,0],[8000,2],[9000,4],[10000,6],[10500,8],[11000,10],[11500,12],[12000,14]]},
+  {"metric":"demo_counter_total","labels":{"id":"3","zone":"a"},"points":[[8000,0],[9000,0.125],[10000,0.25],[11000,0.5],[12000,0.75]]},
+  {"metric":"demo_counter_total","labels":{"id":"4","zone":"b"},"points":[[7000,0],[8000,8],[9000,16],[10000,32],[11000,64],[12000,128]]},
+  {"metric":"demo_counter_total","labels":{"id":"5","zone":"a"},"points":[[12000,1]]}
+]

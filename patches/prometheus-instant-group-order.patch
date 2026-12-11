@@ -1,0 +1,29 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index c86fd87..751eece 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2433,11 +2433,22 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value,
+ 	if ev.mqeMetadata == nil {
+ 		switch e := expr.(type) {
+ 		case *parser.AggregateExpr:
+-			if e.Op == parser.TOPK || e.Op == parser.BOTTOMK {
++			switch e.Op {
++			case parser.TOPK, parser.BOTTOMK:
+ 				return ev.evalWithMetadata(ctx, expr)
++			case parser.COUNT_VALUES, parser.LIMITK, parser.LIMIT_RATIO:
++				// These operators construct their output from the samples.
++			default:
++				// A selected series can be empty at the evaluation step and
++				// still determine when MQE emits its aggregation group.
++				if ev.startTimestamp == ev.endTimestamp && (e.Without || len(e.Grouping) != 0) {
++					return ev.evalWithMetadata(ctx, expr)
++				}
+ 			}
+ 		case *parser.BinaryExpr:
+-			if e.Op.IsSetOperator() || e.VectorMatching != nil && !mqeUniqueMatchInputs(e) {
++			// Even a provably unique instant join orders its results using
++			// the full metadata counts and traversal order of both operands.
++			if e.Op.IsSetOperator() || e.VectorMatching != nil && (ev.startTimestamp == ev.endTimestamp || !mqeUniqueMatchInputs(e)) {
+ 				return ev.evalWithMetadata(ctx, expr)
+ 			}
+ 		}

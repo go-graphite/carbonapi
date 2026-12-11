@@ -176,7 +176,7 @@ func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt
 	if failed {
 		for _, p := range parts {
 			for _, series := range p.matrix {
-				putFPointSlice(series.Floats)
+				putFPointSlice(series.Floats, false)
 				putHPointSlice(series.Histograms)
 			}
 		}
@@ -198,7 +198,7 @@ func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt
 			}
 			out[idx].Floats = append(out[idx].Floats, series.Floats...)
 			out[idx].Histograms = append(out[idx].Histograms, series.Histograms...)
-			putFPointSlice(series.Floats)
+			putFPointSlice(series.Floats, false)
 			putHPointSlice(series.Histograms)
 		}
 	}
@@ -278,7 +278,7 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 			if op == parser.SUM {
 				v += a.correction
 			}
-			addToSeries(&output[g], ev.startTimestamp+int64(i)*ev.interval, v, nil, steps)
+			ev.addToSeries(&output[g], ev.startTimestamp+int64(i)*ev.interval, v, nil, steps)
 			output[g].DropName = a.dropName
 		}
 	}

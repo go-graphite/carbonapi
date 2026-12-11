@@ -1,0 +1,298 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 63ed26f..c86fd87 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -23,6 +23,7 @@ import (
+ 	"log/slog"
+ 	"maps"
+ 	"math"
++	"math/bits"
+ 	"reflect"
+ 	"runtime"
+ 	"slices"
+@@ -249,7 +250,7 @@ func (q *query) Cancel() {
+ // Close implements the Query interface.
+ func (q *query) Close() {
+ 	for _, s := range q.matrix {
+-		putFPointSlice(s.Floats)
++		putFPointSlice(s.Floats, q.strictCompatibility)
+ 		putHPointSlice(s.Histograms)
+ 	}
+ }
+@@ -1719,7 +1720,7 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
+ 		if skipEmpty && i == 1 {
+ 			if metadata, ok := ev.mqeExprMetadata(exprs[0]); ok && len(metadata) == 0 {
+ 				for _, series := range matrixes[0] {
+-					putFPointSlice(series.Floats)
++					putFPointSlice(series.Floats, ev.strictCompatibility)
+ 					putHPointSlice(series.Histograms)
+ 				}
+ 				ev.currentSamples = originalNumSamples
+@@ -1878,7 +1879,7 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
+ 				} else {
+ 					ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+ 				}
+-				addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
++				ev.addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+ 				seriess[h] = ss
+ 				continue
+ 			}
+@@ -1898,14 +1899,14 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
+ 				ss = &seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+ 				seriesPointers[h] = ss
+ 			}
+-			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
++			ev.addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+ 		}
+ 	}
+ 
+ 	// Reuse the original point slices.
+ 	for _, m := range origMatrixes {
+ 		for _, s := range m {
+-			putFPointSlice(s.Floats)
++			putFPointSlice(s.Floats, ev.strictCompatibility)
+ 			putHPointSlice(s.Histograms)
+ 		}
+ 	}
+@@ -1927,7 +1928,7 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
+ 	origMatrix := slices.Clone(inputMatrix)
+ 	defer func() {
+ 		for _, s := range origMatrix {
+-			putFPointSlice(s.Floats)
++			putFPointSlice(s.Floats, ev.strictCompatibility)
+ 			putHPointSlice(s.Histograms)
+ 		}
+ 	}()
+@@ -2240,7 +2241,7 @@ func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, of
+ 					ev.error(ErrTooManySamples(env))
+ 				}
+ 				if ss.Floats == nil {
+-					ss.Floats = reuseOrGetFPointSlices(prevSS, numSteps)
++					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+ 				}
+ 				if recordOrigT {
+ 					// This is an info metric, where we want to track the original sample timestamp.
+@@ -2902,7 +2903,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 				if len(outVec) > 0 {
+ 					if outVec[0].H == nil {
+ 						if ss.Floats == nil {
+-							ss.Floats = reuseOrGetFPointSlices(prevSS, numSteps)
++							ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+ 						}
+ 
+ 						ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
+@@ -2950,7 +2951,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 		ev.samplesStats.UpdatePeak(ev.currentSamples)
+ 
+ 		ev.currentSamples -= len(floats) + totalHPointSize(histograms)
+-		putFPointSlice(floats)
++		putFPointSlice(floats, ev.strictCompatibility)
+ 		putMatrixSelectorHPointSlice(histograms)
+ 
+ 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
+@@ -3211,14 +3212,14 @@ func reuseOrGetHPointSlices(prevSS *Series, numSteps int) (r []HPoint) {
+ 
+ // reuseOrGetFPointSlices reuses the space from previous slice to create new slice if the former has lots of room.
+ // The previous slices capacity is adjusted so when it is re-used from the pool it doesn't overflow into the new one.
+-func reuseOrGetFPointSlices(prevSS *Series, numSteps int) (r []FPoint) {
++func (ev *evaluator) reuseOrGetFPointSlices(prevSS *Series, numSteps int) (r []FPoint) {
+ 	if prevSS != nil && cap(prevSS.Floats)-2*len(prevSS.Floats) > 0 {
+ 		r = prevSS.Floats[len(prevSS.Floats):]
+ 		prevSS.Floats = prevSS.Floats[0:len(prevSS.Floats):len(prevSS.Floats)]
+ 		return r
+ 	}
+ 
+-	return getFPointSlice(numSteps)
++	return ev.getFPointSlice(numSteps)
+ }
+ 
+ func (ev *evaluator) rangeEvalTimestampFunctionOverVectorSelector(ctx context.Context, vs *parser.VectorSelector, call FunctionCall, e *parser.Call) (parser.Value, annotations.Annotations) {
+@@ -3330,8 +3331,9 @@ func (ev *evaluator) vectorSelectorSingle(it *storage.MemoizedSeriesIterator, of
+ }
+ 
+ var (
+-	fPointPool zeropool.Pool[[]FPoint]
+-	hPointPool zeropool.Pool[[]HPoint]
++	fPointPool        zeropool.Pool[[]FPoint]
++	strictFPointPools [bits.UintSize]zeropool.Pool[[]FPoint]
++	hPointPool        zeropool.Pool[[]HPoint]
+ 
+ 	// matrixSelectorHPool holds reusable histogram slices used by the matrix
+ 	// selector. The key difference between this pool and the hPointPool is that
+@@ -3341,23 +3343,31 @@ var (
+ 	matrixSelectorHPool zeropool.Pool[[]HPoint]
+ )
+ 
+-func getFPointSlice(sz int) []FPoint {
+-	if p := fPointPool.Get(); p != nil {
+-		return p
++func (ev *evaluator) getFPointSlice(sz int) []FPoint {
++	if !ev.strictCompatibility {
++		if p := fPointPool.Get(); p != nil {
++			return p
++		}
++		return make([]FPoint, 0, min(sz, maxPointsSliceSize))
+ 	}
+-
+-	if sz > maxPointsSliceSize {
+-		sz = maxPointsSliceSize
++	sz = min(sz, maxPointsSliceSize)
++	if p := strictFPointPools[bits.Len(uint(sz))].Get(); p != nil && cap(p) >= sz {
++		return p
+ 	}
+-
+ 	return make([]FPoint, 0, sz)
+ }
+ 
+-// putFPointSlice will return a FPoint slice of size max(maxPointsSliceSize, sz).
+-// This function is called with an estimated size which often can be over-estimated.
+-func putFPointSlice(p []FPoint) {
+-	if p != nil {
+-		fPointPool.Put(p[:0])
++// Group buffers by capacity so a small result cannot pin a large range buffer.
++// Oversized buffers are useful to their current query only.
++func putFPointSlice(p []FPoint, strict bool) {
++	if !strict {
++		if p != nil {
++			fPointPool.Put(p[:0])
++		}
++		return
++	}
++	if n := cap(p); n > 0 && n <= maxPointsSliceSize {
++		strictFPointPools[bits.Len(uint(n))].Put(p[:0])
+ 	}
+ }
+ 
+@@ -3457,7 +3467,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
+ 		if totalSize > 0 {
+ 			matrix = append(matrix, ss)
+ 		} else {
+-			putFPointSlice(ss.Floats)
++			putFPointSlice(ss.Floats, ev.strictCompatibility)
+ 			putHPointSlice(ss.Histograms)
+ 		}
+ 	}
+@@ -3632,7 +3642,7 @@ loop:
+ 					ev.error(ErrTooManySamples(env))
+ 				}
+ 				if floats == nil {
+-					floats = getFPointSlice(16)
++					floats = ev.getFPointSlice(16)
+ 				}
+ 				floatWindow.observe(floats, f)
+ 				floats = append(floats, FPoint{T: t, F: f})
+@@ -3684,7 +3694,7 @@ loop:
+ 				ev.error(ErrTooManySamples(env))
+ 			}
+ 			if floats == nil {
+-				floats = getFPointSlice(16)
++				floats = ev.getFPointSlice(16)
+ 			}
+ 			floatWindow.observe(floats, f)
+ 			floats = append(floats, FPoint{T: t, F: f})
+@@ -4693,7 +4703,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
+ 		}
+ 
+ 		ss := &outputMatrix[ri]
+-		addToSeries(ss, enh.Ts, aggr.floatValue, aggr.histogramValue, numSteps)
++		ev.addToSeries(ss, enh.Ts, aggr.floatValue, aggr.histogramValue, numSteps)
+ 		ss.DropName = aggr.dropName
+ 	}
+ 
+@@ -4888,7 +4898,7 @@ seriesLoop:
+ 			if !ok {
+ 				ss = Series{Metric: lbls, DropName: dropName}
+ 			}
+-			addToSeries(&ss, enh.Ts, f, h, numSteps)
++			ev.addToSeries(&ss, enh.Ts, f, h, numSteps)
+ 			seriess[hash] = ss
+ 		}
+ 	}
+@@ -5073,10 +5083,10 @@ func (ev *evaluator) mergeSeriesWithSameLabelset(mat Matrix) Matrix {
+ 	return merged
+ }
+ 
+-func addToSeries(ss *Series, ts int64, f float64, h *histogram.FloatHistogram, numSteps int) {
++func (ev *evaluator) addToSeries(ss *Series, ts int64, f float64, h *histogram.FloatHistogram, numSteps int) {
+ 	if h == nil {
+ 		if ss.Floats == nil {
+-			ss.Floats = getFPointSlice(numSteps)
++			ss.Floats = ev.getFPointSlice(numSteps)
+ 		}
+ 		ss.Floats = append(ss.Floats, FPoint{T: ts, F: f})
+ 		return
+diff --git a/vendor/github.com/prometheus/prometheus/promql/info.go b/vendor/github.com/prometheus/prometheus/promql/info.go
+index 539e5ad..b0bb01f 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/info.go
++++ b/vendor/github.com/prometheus/prometheus/promql/info.go
+@@ -341,7 +341,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
+ 			} else {
+ 				ss = seriesAndTimestamp{Series{Metric: sample.Metric}, ts}
+ 			}
+-			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
++			ev.addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+ 			seriess[h] = ss
+ 		}
+ 	}
+@@ -349,7 +349,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
+ 	// Reuse the original point slices.
+ 	for _, m := range origMatrices {
+ 		for _, s := range m {
+-			putFPointSlice(s.Floats)
++			putFPointSlice(s.Floats, ev.strictCompatibility)
+ 			putHPointSlice(s.Histograms)
+ 		}
+ 	}
+diff --git a/vendor/github.com/prometheus/prometheus/promql/parallel.go b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+index bb2a1d0..c3abb5f 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/parallel.go
++++ b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+@@ -176,7 +176,7 @@ func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt
+ 	if failed {
+ 		for _, p := range parts {
+ 			for _, series := range p.matrix {
+-				putFPointSlice(series.Floats)
++				putFPointSlice(series.Floats, false)
+ 				putHPointSlice(series.Histograms)
+ 			}
+ 		}
+@@ -198,7 +198,7 @@ func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt
+ 			}
+ 			out[idx].Floats = append(out[idx].Floats, series.Floats...)
+ 			out[idx].Histograms = append(out[idx].Histograms, series.Histograms...)
+-			putFPointSlice(series.Floats)
++			putFPointSlice(series.Floats, false)
+ 			putHPointSlice(series.Histograms)
+ 		}
+ 	}
+@@ -278,7 +278,7 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
+ 			if op == parser.SUM {
+ 				v += a.correction
+ 			}
+-			addToSeries(&output[g], ev.startTimestamp+int64(i)*ev.interval, v, nil, steps)
++			ev.addToSeries(&output[g], ev.startTimestamp+int64(i)*ev.interval, v, nil, steps)
+ 			output[g].DropName = a.dropName
+ 		}
+ 	}
+diff --git a/vendor/github.com/prometheus/prometheus/promql/range_binary.go b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+index b6b2954..cce15e6 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -120,7 +120,7 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
+ 			}
+ 
+ 			if slot.Floats == nil {
+-				slot.Floats = getFPointSlice(numSteps)
++				slot.Floats = ev.getFPointSlice(numSteps)
+ 				byHash[slot.hash] = i
+ 			}
+ 			slot.Floats = append(slot.Floats, FPoint{T: ts, F: f})
+@@ -134,7 +134,7 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
+ 
+ 	for _, matrix := range matrices {
+ 		for _, series := range matrix {
+-			putFPointSlice(series.Floats)
++			putFPointSlice(series.Floats, ev.strictCompatibility)
+ 		}
+ 	}
+ 	// Use the original first-emission map assembly. The caller still applies

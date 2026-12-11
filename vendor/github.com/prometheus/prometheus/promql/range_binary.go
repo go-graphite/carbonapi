@@ -120,7 +120,7 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 			}
 
 			if slot.Floats == nil {
-				slot.Floats = getFPointSlice(numSteps)
+				slot.Floats = ev.getFPointSlice(numSteps)
 				byHash[slot.hash] = i
 			}
 			slot.Floats = append(slot.Floats, FPoint{T: ts, F: f})
@@ -134,7 +134,7 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 
 	for _, matrix := range matrices {
 		for _, series := range matrix {
-			putFPointSlice(series.Floats)
+			putFPointSlice(series.Floats, ev.strictCompatibility)
 		}
 	}
 	// Use the original first-emission map assembly. The caller still applies

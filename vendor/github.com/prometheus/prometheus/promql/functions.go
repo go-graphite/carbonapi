@@ -510,7 +510,7 @@ func extrapolatedRate(vals Matrix, args parser.Expressions, enh *EvalNodeHelper,
 		firstT = samples.Floats[0].T
 		lastT = samples.Floats[numSamplesMinusOne].T
 		resultFloat = samples.Floats[numSamplesMinusOne].F - samples.Floats[0].F
-		if !isCounter {
+		if !isCounter || enh.floatWindowResetFree {
 			break
 		}
 		// Handle counter resets:
@@ -2447,6 +2447,9 @@ func pickFirstSampleIndices(floats []FPoint, histograms []HPoint, args parser.Ex
 
 // === resets(Matrix parser.ValueTypeMatrix) (Vector, Annotations) ===
 func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+	if enh.floatWindowResetFree {
+		return append(enh.Out, Sample{F: 0}), nil
+	}
 	if len(matrixVal) == 0 {
 		return enh.Out, nil
 	}

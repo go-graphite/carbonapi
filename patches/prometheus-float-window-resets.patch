@@ -1,0 +1,164 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index cc0101d..63ed26f 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1528,6 +1528,8 @@ type EvalNodeHelper struct {
+ 
+ 	// StartTimestamps optionally provides sample start timestamps aligned with matrix samples.
+ 	StartTimestamps *StartTimestamps
++
++	floatWindowResetFree bool
+ }
+ 
+ func (enh *EvalNodeHelper) resetSigsPresent() []bool {
+@@ -2118,7 +2120,7 @@ func (ev *evaluator) smoothSeries(series []storage.Series, offset time.Duration,
+ 			matrixStart := dataTS - lb
+ 			matrixEnd := dataTS + lb
+ 
+-			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil)
++			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil, nil)
+ 			if len(floats) == 0 && len(hists) == 0 {
+ 				continue
+ 			}
+@@ -2773,6 +2775,16 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 			startTimestamps = &StartTimestamps{}
+ 		}
+ 
++		var floatWindow *floatRangeWindow
++		if ev.strictCompatibility && !ev.disableRangeFastPaths && startTimestamps == nil &&
++			!selVS.Anchored && !selVS.Smoothed && selVS.Timestamp == nil &&
++			ev.startTimestamp != ev.endTimestamp && selRange > ev.interval {
++			switch e.Func.Name {
++			case "rate", "increase", "resets":
++				floatWindow = &floatRangeWindow{}
++			}
++		}
++
+ 		// The last_over_time and first_over_time functions act like
+ 		// offset; thus, they should keep the metric name.  For all the
+ 		// other range vector functions, the only change needed is to
+@@ -2795,6 +2807,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 			if startTimestamps != nil {
+ 				startTimestamps.Reset()
+ 			}
++			if floatWindow != nil {
++				floatWindow.lastReset = 0
++			}
+ 			chkIter = s.Iterator(chkIter)
+ 			it.Reset(chkIter)
+ 
+@@ -2843,7 +2858,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 						mint -= durationMilliseconds(ev.lookbackDelta)
+ 						maxt += durationMilliseconds(ev.lookbackDelta)
+ 					}
+-					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps)
++					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow)
+ 				}
+ 				if len(floats)+len(histograms) == 0 {
+ 					continue
+@@ -2871,6 +2886,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 				inMatrix[0].Histograms = histograms
+ 				enh.Ts = ts
+ 				enh.StartTimestamps = startTimestamps
++				if floatWindow != nil {
++					enh.floatWindowResetFree = len(histograms) == 0 && floatWindow.lastReset == 0
++				}
+ 
+ 				// Make the function call.
+ 				outVec, annos := call(vectorVals, inMatrix, e.Args, enh)
+@@ -3419,7 +3437,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
+ 			Metric: series[i].Labels(),
+ 		}
+ 
+-		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil)
++		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil, nil)
+ 		switch {
+ 		case vs.Anchored:
+ 			if ss.Histograms != nil {
+@@ -3446,6 +3464,18 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
+ 	return matrix, ws
+ }
+ 
++// floatRangeWindow records the index of the last decrease's second sample.
++// Index zero means there is no pair with a decrease inside the window.
++type floatRangeWindow struct {
++	lastReset int
++}
++
++func (w *floatRangeWindow) observe(points []FPoint, f float64) {
++	if w != nil && len(points) > 0 && f < points[len(points)-1].F {
++		w.lastReset = len(points)
++	}
++}
++
+ // matrixIterSlice populates a matrix vector covering the requested range for a
+ // single time series, with points retrieved from an iterator.
+ //
+@@ -3463,7 +3493,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
+ // values returned by a previous call.
+ func (ev *evaluator) matrixIterSlice(
+ 	it *storage.BufferedSeriesIterator, mint, maxt int64,
+-	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps,
++	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, floatWindow *floatRangeWindow,
+ ) ([]FPoint, []HPoint, *StartTimestamps) {
+ 	mintFloats, mintHistograms := mint, mint
+ 
+@@ -3478,6 +3508,9 @@ func (ev *evaluator) matrixIterSlice(
+ 		for drop = 0; floats[drop].T <= mint; drop++ {
+ 		}
+ 		ev.currentSamples -= drop
++		if floatWindow != nil {
++			floatWindow.lastReset = max(0, floatWindow.lastReset-drop)
++		}
+ 		copy(floats, floats[drop:])
+ 		floats = floats[:len(floats)-drop]
+ 		// Only append points with timestamps after the last timestamp we have.
+@@ -3490,6 +3523,9 @@ func (ev *evaluator) matrixIterSlice(
+ 		}
+ 	} else {
+ 		ev.currentSamples -= len(floats)
++		if floatWindow != nil {
++			floatWindow.lastReset = 0
++		}
+ 		if floats != nil {
+ 			floats = floats[:0]
+ 		}
+@@ -3598,6 +3634,7 @@ loop:
+ 				if floats == nil {
+ 					floats = getFPointSlice(16)
+ 				}
++				floatWindow.observe(floats, f)
+ 				floats = append(floats, FPoint{T: t, F: f})
+ 
+ 				if startTimestamps != nil {
+@@ -3649,6 +3686,7 @@ loop:
+ 			if floats == nil {
+ 				floats = getFPointSlice(16)
+ 			}
++			floatWindow.observe(floats, f)
+ 			floats = append(floats, FPoint{T: t, F: f})
+ 
+ 			if startTimestamps != nil {
+diff --git a/vendor/github.com/prometheus/prometheus/promql/functions.go b/vendor/github.com/prometheus/prometheus/promql/functions.go
+index e84d25b..9f11fa8 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/functions.go
++++ b/vendor/github.com/prometheus/prometheus/promql/functions.go
+@@ -510,7 +510,7 @@ func extrapolatedRate(vals Matrix, args parser.Expressions, enh *EvalNodeHelper,
+ 		firstT = samples.Floats[0].T
+ 		lastT = samples.Floats[numSamplesMinusOne].T
+ 		resultFloat = samples.Floats[numSamplesMinusOne].F - samples.Floats[0].F
+-		if !isCounter {
++		if !isCounter || enh.floatWindowResetFree {
+ 			break
+ 		}
+ 		// Handle counter resets:
+@@ -2447,6 +2447,9 @@ func pickFirstSampleIndices(floats []FPoint, histograms []HPoint, args parser.Ex
+ 
+ // === resets(Matrix parser.ValueTypeMatrix) (Vector, Annotations) ===
+ func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++	if enh.floatWindowResetFree {
++		return append(enh.Out, Sample{F: 0}), nil
++	}
+ 	if len(matrixVal) == 0 {
+ 		return enh.Out, nil
+ 	}

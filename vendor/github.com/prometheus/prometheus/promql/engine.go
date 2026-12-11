@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"math/bits"
 	"reflect"
 	"runtime"
 	"slices"
@@ -249,7 +250,7 @@ func (q *query) Cancel() {
 // Close implements the Query interface.
 func (q *query) Close() {
 	for _, s := range q.matrix {
-		putFPointSlice(s.Floats)
+		putFPointSlice(s.Floats, q.strictCompatibility)
 		putHPointSlice(s.Histograms)
 	}
 }
@@ -1411,6 +1412,8 @@ type evaluator struct {
 	useStartTimestamps       bool
 	rangeOptimizations       bool
 	disableRangeFastPaths    bool
+	inSubquery               bool
+	rangeSum                 *rangeSum
 	querier                  storage.Querier
 	strictCompatibility      bool
 	mqeMetadata              *mqeMetadataState
@@ -1528,6 +1531,8 @@ type EvalNodeHelper struct {
 
 	// StartTimestamps optionally provides sample start timestamps aligned with matrix samples.
 	StartTimestamps *StartTimestamps
+
+	floatWindowResetFree bool
 }
 
 func (enh *EvalNodeHelper) resetSigsPresent() []bool {
@@ -1717,7 +1722,7 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
 		if skipEmpty && i == 1 {
 			if metadata, ok := ev.mqeExprMetadata(exprs[0]); ok && len(metadata) == 0 {
 				for _, series := range matrixes[0] {
-					putFPointSlice(series.Floats)
+					putFPointSlice(series.Floats, ev.strictCompatibility)
 					putHPointSlice(series.Histograms)
 				}
 				ev.currentSamples = originalNumSamples
@@ -1876,7 +1881,7 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
 				} else {
 					ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
 				}
-				addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+				ev.addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
 				seriess[h] = ss
 				continue
 			}
@@ -1896,14 +1901,14 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
 				ss = &seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
 				seriesPointers[h] = ss
 			}
-			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+			ev.addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
 		}
 	}
 
 	// Reuse the original point slices.
 	for _, m := range origMatrixes {
 		for _, s := range m {
-			putFPointSlice(s.Floats)
+			putFPointSlice(s.Floats, ev.strictCompatibility)
 			putHPointSlice(s.Histograms)
 		}
 	}
@@ -1925,7 +1930,7 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 	origMatrix := slices.Clone(inputMatrix)
 	defer func() {
 		for _, s := range origMatrix {
-			putFPointSlice(s.Floats)
+			putFPointSlice(s.Floats, ev.strictCompatibility)
 			putHPointSlice(s.Histograms)
 		}
 	}()
@@ -2118,7 +2123,7 @@ func (ev *evaluator) smoothSeries(series []storage.Series, offset time.Duration,
 			matrixStart := dataTS - lb
 			matrixEnd := dataTS + lb
 
-			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil)
+			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil, nil)
 			if len(floats) == 0 && len(hists) == 0 {
 				continue
 			}
@@ -2238,7 +2243,7 @@ func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, of
 					ev.error(ErrTooManySamples(env))
 				}
 				if ss.Floats == nil {
-					ss.Floats = reuseOrGetFPointSlices(prevSS, numSteps)
+					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
 				}
 				if recordOrigT {
 					// This is an info metric, where we want to track the original sample timestamp.
@@ -2338,6 +2343,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 		querier:                  ev.querier,
 		strictCompatibility:      ev.strictCompatibility,
 		disableRangeFastPaths:    ev.disableRangeFastPaths,
+		inSubquery:               true,
 		mqeMetadata:              ev.mqeMetadata,
 	}
 
@@ -2430,11 +2436,22 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 	if ev.mqeMetadata == nil {
 		switch e := expr.(type) {
 		case *parser.AggregateExpr:
-			if e.Op == parser.TOPK || e.Op == parser.BOTTOMK {
+			switch e.Op {
+			case parser.TOPK, parser.BOTTOMK:
 				return ev.evalWithMetadata(ctx, expr)
+			case parser.COUNT_VALUES, parser.LIMITK, parser.LIMIT_RATIO:
+				// These operators construct their output from the samples.
+			default:
+				// A selected series can be empty at the evaluation step and
+				// still determine when MQE emits its aggregation group.
+				if ev.startTimestamp == ev.endTimestamp && (e.Without || len(e.Grouping) != 0) {
+					return ev.evalWithMetadata(ctx, expr)
+				}
 			}
 		case *parser.BinaryExpr:
-			if e.Op.IsSetOperator() || e.VectorMatching != nil && !mqeUniqueMatchInputs(e) {
+			// Even a provably unique instant join orders its results using
+			// the full metadata counts and traversal order of both operands.
+			if e.Op.IsSetOperator() || e.VectorMatching != nil && (ev.startTimestamp == ev.endTimestamp || !mqeUniqueMatchInputs(e)) {
 				return ev.evalWithMetadata(ctx, expr)
 			}
 		}
@@ -2608,12 +2625,19 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		fp, ws := newFParams(ctx, ev, e.Param)
 		warnings.Merge(ws)
 		// Now fetch the data to be aggregated.
+		sum := ev.planRangeSum(e)
+		ev.rangeSum = sum
 		val, ws := ev.eval(ctx, e.Expr)
+		ev.rangeSum = nil
 		warnings.Merge(ws)
-		inputMatrix := val.(Matrix)
 
-		result, ws := ev.rangeEvalAgg(ctx, e, sortedGrouping, inputMatrix, fp)
-		warnings.Merge(ws)
+		var result Matrix
+		if sum != nil && sum.input != nil {
+			result = sum.result(ctx, ev)
+		} else {
+			result, ws = ev.rangeEvalAgg(ctx, e, sortedGrouping, val.(Matrix), fp)
+			warnings.Merge(ws)
+		}
 		ev.currentSamples = originalNumSamples + result.TotalSamples()
 		ev.samplesStats.UpdatePeak(ev.currentSamples)
 
@@ -2732,6 +2756,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		if err != nil {
 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
 		}
+		sum := ev.prepareRangeSum(ctx, e, selVS.Series, numSteps)
+		reuseOutput := ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
+		var outputFloats []FPoint
 		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
 		offset := durationMilliseconds(selVS.Offset)
 		selRange := durationMilliseconds(sel.Range)
@@ -2773,6 +2800,16 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			startTimestamps = &StartTimestamps{}
 		}
 
+		var floatWindow *floatRangeWindow
+		if ev.strictCompatibility && !ev.disableRangeFastPaths && startTimestamps == nil &&
+			!selVS.Anchored && !selVS.Smoothed && selVS.Timestamp == nil &&
+			ev.startTimestamp != ev.endTimestamp && selRange > ev.interval {
+			switch e.Func.Name {
+			case "rate", "increase", "resets":
+				floatWindow = &floatRangeWindow{}
+			}
+		}
+
 		// The last_over_time and first_over_time functions act like
 		// offset; thus, they should keep the metric name.  For all the
 		// other range vector functions, the only change needed is to
@@ -2795,6 +2832,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			if startTimestamps != nil {
 				startTimestamps.Reset()
 			}
+			if floatWindow != nil {
+				floatWindow.lastReset = 0
+			}
 			chkIter = s.Iterator(chkIter)
 			it.Reset(chkIter)
 
@@ -2808,9 +2848,14 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			seriesDropName := dropName || inputDropName
 
 			metric := selVS.Series[i].Labels()
-			if !ev.enableDelayedNameRemoval && seriesDropName {
+			switch {
+			case sum != nil:
+				metric = sum.input[i].metric
+			case !ev.enableDelayedNameRemoval && seriesDropName:
 				metric = metric.DropReserved(schema.IsMetadataLabel)
 			}
+			floatCount := 0
+			outputFloats = outputFloats[:0]
 			ss := Series{
 				Metric:   metric,
 				DropName: seriesDropName,
@@ -2843,7 +2888,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 						mint -= durationMilliseconds(ev.lookbackDelta)
 						maxt += durationMilliseconds(ev.lookbackDelta)
 					}
-					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps)
+					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow)
 				}
 				if len(floats)+len(histograms) == 0 {
 					continue
@@ -2871,6 +2916,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 				inMatrix[0].Histograms = histograms
 				enh.Ts = ts
 				enh.StartTimestamps = startTimestamps
+				if floatWindow != nil {
+					enh.floatWindowResetFree = len(histograms) == 0 && floatWindow.lastReset == 0
+				}
 
 				// Make the function call.
 				outVec, annos := call(vectorVals, inMatrix, e.Args, enh)
@@ -2883,11 +2931,18 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 				enh.Out = outVec[:0]
 				if len(outVec) > 0 {
 					if outVec[0].H == nil {
-						if ss.Floats == nil {
-							ss.Floats = reuseOrGetFPointSlices(prevSS, numSteps)
+						floatCount++
+						switch {
+						case sum != nil:
+							sum.add(sum.input[i].group, step, outVec[0].F)
+						case reuseOutput:
+							outputFloats = append(outputFloats, FPoint{F: outVec[0].F, T: ts})
+						default:
+							if ss.Floats == nil {
+								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+							}
+							ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
 						}
-
-						ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
 					} else {
 						if ss.Histograms == nil {
 							ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
@@ -2900,19 +2955,25 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			}
 			histSamples := totalHPointSize(ss.Histograms)
 
-			if len(ss.Floats)+histSamples > 0 {
-				if ev.currentSamples+len(ss.Floats)+histSamples > ev.maxSamples {
+			if floatCount+histSamples > 0 {
+				if ev.currentSamples+floatCount+histSamples > ev.maxSamples {
 					ev.error(ErrTooManySamples(env))
+				}
+				if len(outputFloats) > 0 {
+					ss.Floats = append(ev.getFPointSlice(floatCount), outputFloats...)
 				}
 				mat = append(mat, ss)
 				prevSS = &mat[len(mat)-1]
-				ev.currentSamples += len(ss.Floats) + histSamples
+				ev.currentSamples += floatCount + histSamples
+			}
+			if sum != nil {
+				sum.finishSeries(ev, i, floatCount)
 			}
 			ev.samplesStats.UpdatePeak(ev.currentSamples)
 
 			if e.Func.Name == "rate" || e.Func.Name == "increase" {
 				metricName := inMatrix[0].Metric.Get(labels.MetricName)
-				if metricName != "" && len(ss.Floats) > 0 {
+				if metricName != "" && floatCount > 0 {
 					if ev.enableTypeAndUnitLabels {
 						// When type-and-unit-labels feature is enabled, check __type__ label
 						typeLabel := inMatrix[0].Metric.Get("__type__")
@@ -2932,7 +2993,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		ev.samplesStats.UpdatePeak(ev.currentSamples)
 
 		ev.currentSamples -= len(floats) + totalHPointSize(histograms)
-		putFPointSlice(floats)
+		putFPointSlice(floats, ev.strictCompatibility)
 		putMatrixSelectorHPointSlice(histograms)
 
 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
@@ -3040,6 +3101,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 				if ev.strictCompatibility && e.VectorMatching.Card == parser.CardOneToOne {
 					empty, ws := ev.mqeEmptyBinary(ctx, e)
 					if empty {
+						if ev.mqeMetadata != nil {
+							ev.mqeMetadata.series[e] = nil
+						}
 						return Matrix{}, ws
 					}
 					warnings = ws
@@ -3193,14 +3257,14 @@ func reuseOrGetHPointSlices(prevSS *Series, numSteps int) (r []HPoint) {
 
 // reuseOrGetFPointSlices reuses the space from previous slice to create new slice if the former has lots of room.
 // The previous slices capacity is adjusted so when it is re-used from the pool it doesn't overflow into the new one.
-func reuseOrGetFPointSlices(prevSS *Series, numSteps int) (r []FPoint) {
+func (ev *evaluator) reuseOrGetFPointSlices(prevSS *Series, numSteps int) (r []FPoint) {
 	if prevSS != nil && cap(prevSS.Floats)-2*len(prevSS.Floats) > 0 {
 		r = prevSS.Floats[len(prevSS.Floats):]
 		prevSS.Floats = prevSS.Floats[0:len(prevSS.Floats):len(prevSS.Floats)]
 		return r
 	}
 
-	return getFPointSlice(numSteps)
+	return ev.getFPointSlice(numSteps)
 }
 
 func (ev *evaluator) rangeEvalTimestampFunctionOverVectorSelector(ctx context.Context, vs *parser.VectorSelector, call FunctionCall, e *parser.Call) (parser.Value, annotations.Annotations) {
@@ -3312,8 +3376,9 @@ func (ev *evaluator) vectorSelectorSingle(it *storage.MemoizedSeriesIterator, of
 }
 
 var (
-	fPointPool zeropool.Pool[[]FPoint]
-	hPointPool zeropool.Pool[[]HPoint]
+	fPointPool        zeropool.Pool[[]FPoint]
+	strictFPointPools [bits.UintSize]zeropool.Pool[[]FPoint]
+	hPointPool        zeropool.Pool[[]HPoint]
 
 	// matrixSelectorHPool holds reusable histogram slices used by the matrix
 	// selector. The key difference between this pool and the hPointPool is that
@@ -3323,23 +3388,31 @@ var (
 	matrixSelectorHPool zeropool.Pool[[]HPoint]
 )
 
-func getFPointSlice(sz int) []FPoint {
-	if p := fPointPool.Get(); p != nil {
+func (ev *evaluator) getFPointSlice(sz int) []FPoint {
+	if !ev.strictCompatibility {
+		if p := fPointPool.Get(); p != nil {
+			return p
+		}
+		return make([]FPoint, 0, min(sz, maxPointsSliceSize))
+	}
+	sz = min(sz, maxPointsSliceSize)
+	if p := strictFPointPools[bits.Len(uint(sz))].Get(); p != nil && cap(p) >= sz {
 		return p
 	}
-
-	if sz > maxPointsSliceSize {
-		sz = maxPointsSliceSize
-	}
-
 	return make([]FPoint, 0, sz)
 }
 
-// putFPointSlice will return a FPoint slice of size max(maxPointsSliceSize, sz).
-// This function is called with an estimated size which often can be over-estimated.
-func putFPointSlice(p []FPoint) {
-	if p != nil {
-		fPointPool.Put(p[:0])
+// Group buffers by capacity so a small result cannot pin a large range buffer.
+// Oversized buffers are useful to their current query only.
+func putFPointSlice(p []FPoint, strict bool) {
+	if !strict {
+		if p != nil {
+			fPointPool.Put(p[:0])
+		}
+		return
+	}
+	if n := cap(p); n > 0 && n <= maxPointsSliceSize {
+		strictFPointPools[bits.Len(uint(n))].Put(p[:0])
 	}
 }
 
@@ -3419,7 +3492,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 			Metric: series[i].Labels(),
 		}
 
-		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil)
+		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil, nil)
 		switch {
 		case vs.Anchored:
 			if ss.Histograms != nil {
@@ -3439,11 +3512,23 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 		if totalSize > 0 {
 			matrix = append(matrix, ss)
 		} else {
-			putFPointSlice(ss.Floats)
+			putFPointSlice(ss.Floats, ev.strictCompatibility)
 			putHPointSlice(ss.Histograms)
 		}
 	}
 	return matrix, ws
+}
+
+// floatRangeWindow records the index of the last decrease's second sample.
+// Index zero means there is no pair with a decrease inside the window.
+type floatRangeWindow struct {
+	lastReset int
+}
+
+func (w *floatRangeWindow) observe(points []FPoint, f float64) {
+	if w != nil && len(points) > 0 && f < points[len(points)-1].F {
+		w.lastReset = len(points)
+	}
 }
 
 // matrixIterSlice populates a matrix vector covering the requested range for a
@@ -3463,7 +3548,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 // values returned by a previous call.
 func (ev *evaluator) matrixIterSlice(
 	it *storage.BufferedSeriesIterator, mint, maxt int64,
-	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps,
+	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, floatWindow *floatRangeWindow,
 ) ([]FPoint, []HPoint, *StartTimestamps) {
 	mintFloats, mintHistograms := mint, mint
 
@@ -3478,6 +3563,9 @@ func (ev *evaluator) matrixIterSlice(
 		for drop = 0; floats[drop].T <= mint; drop++ {
 		}
 		ev.currentSamples -= drop
+		if floatWindow != nil {
+			floatWindow.lastReset = max(0, floatWindow.lastReset-drop)
+		}
 		copy(floats, floats[drop:])
 		floats = floats[:len(floats)-drop]
 		// Only append points with timestamps after the last timestamp we have.
@@ -3490,6 +3578,9 @@ func (ev *evaluator) matrixIterSlice(
 		}
 	} else {
 		ev.currentSamples -= len(floats)
+		if floatWindow != nil {
+			floatWindow.lastReset = 0
+		}
 		if floats != nil {
 			floats = floats[:0]
 		}
@@ -3596,8 +3687,9 @@ loop:
 					ev.error(ErrTooManySamples(env))
 				}
 				if floats == nil {
-					floats = getFPointSlice(16)
+					floats = ev.getFPointSlice(16)
 				}
+				floatWindow.observe(floats, f)
 				floats = append(floats, FPoint{T: t, F: f})
 
 				if startTimestamps != nil {
@@ -3647,8 +3739,9 @@ loop:
 				ev.error(ErrTooManySamples(env))
 			}
 			if floats == nil {
-				floats = getFPointSlice(16)
+				floats = ev.getFPointSlice(16)
 			}
+			floatWindow.observe(floats, f)
 			floats = append(floats, FPoint{T: t, F: f})
 
 			if startTimestamps != nil {
@@ -4655,7 +4748,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 		}
 
 		ss := &outputMatrix[ri]
-		addToSeries(ss, enh.Ts, aggr.floatValue, aggr.histogramValue, numSteps)
+		ev.addToSeries(ss, enh.Ts, aggr.floatValue, aggr.histogramValue, numSteps)
 		ss.DropName = aggr.dropName
 	}
 
@@ -4850,7 +4943,7 @@ seriesLoop:
 			if !ok {
 				ss = Series{Metric: lbls, DropName: dropName}
 			}
-			addToSeries(&ss, enh.Ts, f, h, numSteps)
+			ev.addToSeries(&ss, enh.Ts, f, h, numSteps)
 			seriess[hash] = ss
 		}
 	}
@@ -5035,10 +5128,10 @@ func (ev *evaluator) mergeSeriesWithSameLabelset(mat Matrix) Matrix {
 	return merged
 }
 
-func addToSeries(ss *Series, ts int64, f float64, h *histogram.FloatHistogram, numSteps int) {
+func (ev *evaluator) addToSeries(ss *Series, ts int64, f float64, h *histogram.FloatHistogram, numSteps int) {
 	if h == nil {
 		if ss.Floats == nil {
-			ss.Floats = getFPointSlice(numSteps)
+			ss.Floats = ev.getFPointSlice(numSteps)
 		}
 		ss.Floats = append(ss.Floats, FPoint{T: ts, F: f})
 		return
@@ -5896,6 +5989,9 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
 		slices.Reverse(metadata)
 		return metadata, true
 	case *parser.BinaryExpr:
+		if metadata, ok := ev.mqeMetadata.series[e]; ok {
+			return metadata, true
+		}
 		if e.LHS.Type() == parser.ValueTypeScalar || e.RHS.Type() == parser.ValueTypeScalar {
 			vector := e.LHS
 			if vector.Type() == parser.ValueTypeScalar {
@@ -5914,6 +6010,11 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
 			return metadata, true
 		}
 		left, leftKnown := ev.mqeExprMetadata(e.LHS)
+		// AND and UNLESS can skip the RHS altogether when the LHS has no
+		// headers. Its unevaluated metadata cannot affect their output.
+		if leftKnown && len(left) == 0 && (e.Op == parser.LAND || e.Op == parser.LUNLESS) {
+			return nil, true
+		}
 		right, rightKnown := ev.mqeExprMetadata(e.RHS)
 		if !leftKnown || !rightKnown {
 			return nil, false

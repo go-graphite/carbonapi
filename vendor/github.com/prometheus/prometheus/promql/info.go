@@ -341,7 +341,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 			} else {
 				ss = seriesAndTimestamp{Series{Metric: sample.Metric}, ts}
 			}
-			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+			ev.addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
 			seriess[h] = ss
 		}
 	}
@@ -349,7 +349,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 	// Reuse the original point slices.
 	for _, m := range origMatrices {
 		for _, s := range m {
-			putFPointSlice(s.Floats)
+			putFPointSlice(s.Floats, ev.strictCompatibility)
 			putHPointSlice(s.Histograms)
 		}
 	}
