@@ -17,6 +17,7 @@ import (
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
 	"github.com/go-graphite/carbonapi/zipper/types"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/storage"
@@ -84,7 +85,7 @@ func TestStrictRangePushdownDifferential(t *testing.T) {
 		Tenant: "demo", Start: 9001, End: 12000,
 		Matchers: []promwire.Matcher{{Name: "__name__", Value: "demo_grid", Type: "="}},
 	})
-	for _, response := range []string{"unsupported-version", "declined", "bad-counts", "bad-order", "off-grid", "acknowledged"} {
+	for _, response := range []string{"http-400", "http-500", "declined", "invalid-raw-frame", "bad-counts", "bad-order", "off-grid", "acknowledged"} {
 		t.Run(response, func(t *testing.T) {
 			var offers, fallbacks atomic.Int32
 			reply := []byte{8, 5}
@@ -126,13 +127,24 @@ func TestStrictRangePushdownDifferential(t *testing.T) {
 					t.Errorf("unexpected offer mode %s", mode)
 				}
 				switch response {
-				case "unsupported-version":
+				case "http-400":
 					http.Error(w, "unsupported select version", http.StatusBadRequest)
 					return
+				case "http-500":
+					http.Error(w, "backend error", http.StatusInternalServerError)
+					return
 				case "declined":
-					// Even a successful version 4 response needs an echo.
+					// The range token was learned on the initial request.
+					// A clean decline may omit the capability header.
+					raw.ServeHTTP(w, r)
+					return
+				case "invalid-raw-frame":
+					// The retry must discard a row already decoded from this stream.
+					discard := engineFixtureSeries{metric: "demo_grid", labels: []promwire.Label{{Name: "group", Value: "discard"}},
+						points: []promwire.Sample{{Timestamp: 10000, Value: 123}}}
+					payload := encodeEngineFixture([]engineFixtureSeries{discard}, requestBytes, rangeSplit{start: 9001, end: 12000})
 					w.Header().Set("Content-Type", promwire.ContentType)
-					_, _ = w.Write([]byte{8, 1})
+					_, _ = w.Write(append(payload, 0x80))
 					return
 				}
 				w.Header().Set("Content-Type", promwire.ContentType)
@@ -176,6 +188,10 @@ func TestStrictRangePushdownDifferential(t *testing.T) {
 			for _, encoding := range encodings {
 				checkResponse(encoding)
 				wantOffers++
+				if response == "declined" {
+					checkCounts(wantOffers, wantRaw)
+					continue
+				}
 				wantRaw++
 				checkCounts(wantOffers, wantRaw)
 				// The fallback itself still advertised support. The next
@@ -183,6 +199,95 @@ func TestStrictRangePushdownDifferential(t *testing.T) {
 				checkResponse(encoding)
 				wantRaw++
 				checkCounts(wantOffers, wantRaw)
+			}
+		})
+	}
+}
+
+func TestRangeOfferUsesOrdinaryFetch(t *testing.T) {
+	matchers := []*labels.Matcher{
+		labels.MustNewMatcher(labels.MatchEqual, "__name__", "demo_grid"),
+		labels.MustNewMatcher(labels.MatchRegexp, "group", "a|b"),
+		labels.MustNewMatcher(labels.MatchNotEqual, "group", "b"),
+	}
+	legacy := promwire.SelectRequest{Tenant: "demo", Start: 8000, End: 12000, Matchers: wireMatchers(matchers)}
+	hints := &storage.SelectHints{
+		Start: legacy.Start, End: legacy.End, Func: "last_over_time", Range: 1000,
+		SelectWindows: true, EvalStart: 10000, EvalEnd: 12000, EvalStep: 1000,
+	}
+	alignedStart := int64(9001)
+	demand := &selectDemand{rangeFunc: hints.Func, aggregate: promwire.SelectAggregate{
+		Op: promwire.AggregateMax, Grouping: []string{"group"},
+	}}
+	for _, tc := range []struct {
+		name                                    string
+		source, confirmsBounds, advertisesRange bool
+		wantCalls                               int32
+		wantCaps                                selectCapabilities
+	}{
+		{"aligned decline", false, true, false, 1, selectAlignedBounds | selectRangeGroups},
+		{"alignment lost", false, false, false, 2, selectRangeGroups},
+		{"source rows without echo", true, true, true, 1, selectAlignedBounds | selectSourceSeries | selectRangeGroups},
+		{"source capability lost", true, true, false, 2, selectRangeGroups},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var caps atomic.Uint32
+			initial := selectAlignedBounds | selectRangeGroups
+			if tc.source {
+				initial |= selectSourceSeries
+			}
+			caps.Store(uint32(initial))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				expected := legacy
+				wantMode := ""
+				first := calls.Add(1) == 1
+				if first {
+					expected.Start = alignedStart
+					expected.KeepSourceSeries = tc.source
+					expected.Range = promwire.SelectRange{Function: hints.Func, Start: 10000, End: 12000, Step: 1000, Width: 1000}
+					expected.Aggregate = demand.aggregate
+					expected.Aggregate.Start, expected.Aggregate.End, expected.Aggregate.Step = 10000, 12000, 1000
+					wantMode = selectRangeMode
+				}
+				body, err := io.ReadAll(r.Body)
+				if want := promwire.EncodeSelectRequest(expected); err != nil || !bytes.Equal(body, want) {
+					t.Errorf("Select request %x, want %x, read error %v", body, want, err)
+				}
+				if got := r.Header.Get(selectAggregateHeader); got != wantMode {
+					t.Errorf("Select mode %q, want %q", got, wantMode)
+				}
+				if got := r.Header.Get("X-Prom-Select-Metadata"); (got == "chunks") != expected.KeepSourceSeries {
+					t.Errorf("Select metadata %q, want source series %t", got, expected.KeepSourceSeries)
+				}
+				w.Header().Set("Content-Type", promwire.ContentType)
+				if first && tc.confirmsBounds {
+					w.Header().Set(selectCapabilitiesHeader, "aligned-bounds")
+				}
+				if tc.advertisesRange {
+					w.Header().Add(selectCapabilitiesHeader, "range-groups")
+				}
+				payload := []byte{8, 1}
+				if first && tc.source {
+					label := fixtureBytes(nil, 1, []byte("__name__"))
+					label = fixtureBytes(label, 2, []byte("demo_grid"))
+					row := fixtureBytes(nil, 1, label)
+					payload = fixtureBytes(payload, 2, row)
+				}
+				_, _ = w.Write(payload)
+			}))
+			b := backend{url: server.URL, client: server.Client(), capabilities: &caps}
+			q := querier{queryable: queryable{
+				tenant: "demo", backends: []backend{b}, limits: QueryLimits{MaxSamples: math.MaxInt},
+			}}
+			set := q.selectSeries(t.Context(), hints, matchers, &alignedStart, demand)
+			server.Close()
+			if got, want := set.Next(), tc.source && tc.advertisesRange; got != want || set.Err() != nil {
+				t.Fatalf("got source row %t, want %t, error %v", got, want, set.Err())
+			}
+			if calls.Load() != tc.wantCalls || b.selectCapabilities() != tc.wantCaps {
+				t.Fatalf("got %d requests and capabilities %b, want %d and %b",
+					calls.Load(), b.selectCapabilities(), tc.wantCalls, tc.wantCaps)
 			}
 		})
 	}
@@ -312,14 +417,19 @@ func TestRangeQueryTraceRecording(t *testing.T) {
 }
 
 func TestStrictRangeCapabilitiesByBackend(t *testing.T) {
-	var offers [3]atomic.Int32
+	var offers, calls [3]atomic.Int32
 	var groups []types.BackendServer
 	var urls []string
 	for i, token := range []string{"range-pushdown", "range-groups", ""} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls[i].Add(1)
 			w.Header().Set("Content-Type", promwire.ContentType)
 			if r.Header.Get(selectAggregateHeader) == selectRangeMode {
 				offers[i].Add(1)
+				if token == "range-groups" {
+					_, _ = w.Write([]byte{8, 1})
+					return
+				}
 				w.Header().Set(selectAggregateHeader, selectRangeMode)
 				w.Header().Set(selectAggregateCountsHeader, "0 0")
 				_, _ = w.Write([]byte{8, 5, 32, 1})
@@ -355,12 +465,14 @@ func TestStrictRangeCapabilitiesByBackend(t *testing.T) {
 		{"ungrouped with grouped token", "last_over_time(demo_left[1s]) + last_over_time(demo_right[1s])", all[1:2], [3]int32{}},
 		{"grouped with ungrouped token", "max by (group) (last_over_time(demo_left[1s]))", all[:1], [3]int32{}},
 		{"grouped", "max by (group) (last_over_time(demo_left[1s]))", all[1:2], [3]int32{0, 1, 0}},
+		{"grouped after decline", "max by (group) (last_over_time(demo_left[1s]))", all[1:2], [3]int32{0, 1, 0}},
 		{"unadvertised backend", "max by (group) (last_over_time(demo_left[1s]))", all[2:], [3]int32{}},
 		{"mixed backends", "max by (group) (last_over_time(demo_left[1s]))", all, [3]int32{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for i := range offers {
 				offers[i].Store(0)
+				calls[i].Store(0)
 			}
 			api.backends = tc.backend
 			mux := http.NewServeMux()
@@ -370,6 +482,13 @@ func TestStrictRangeCapabilitiesByBackend(t *testing.T) {
 			}}
 			if got := query.serve(mux); got.Code != http.StatusOK {
 				t.Fatalf("query returned %d: %s", got.Code, got.Body)
+			}
+			if tc.name == "mixed backends" {
+				for i := range calls {
+					if got := calls[i].Load(); got != 1 {
+						t.Errorf("mixed backend %d got %d calls, want 1", i, got)
+					}
+				}
 			}
 			for i, want := range tc.wantOffers {
 				if got := offers[i].Load(); got != want {
