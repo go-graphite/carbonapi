@@ -13,7 +13,9 @@ the same input from the local promwire stub.
 The limits profile uses a 10-minute maximum partial range and a one-series
 fetch cap. The timeout profiles configure the stock querier engine with a
 nanosecond deadline. The response-size fixture expands the padding marker to
-10,300 characters to produce a worker response above the 100 MiB limit.
+10,300 characters to produce a worker response above the 100 MiB limit. The
+full-size replay runs in the default suite. Short mode checks the cutoff and
+413 JSON envelope with a compact result in `TestQueryResponseSizeBoundary`.
 
 The test compares the response status, selected protocol headers, and each
 decoded entity byte. The original compressed streams in `raw` record the encoder

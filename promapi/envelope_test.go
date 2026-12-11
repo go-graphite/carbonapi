@@ -126,6 +126,9 @@ func TestMimirHTTPEnvelope(t *testing.T) {
 		{"timeout-front", "/prometheus", QueryLimits{Timeout: time.Nanosecond}, 24 * time.Hour},
 	} {
 		t.Run(profile.name, func(t *testing.T) {
+			if profile.name == "size" && testing.Short() {
+				t.Skip("full worker result; TestQueryResponseSizeBoundary covers the cutoff in short mode")
+			}
 			raw, err := os.ReadFile("testdata/envelopes-" + profile.name + ".json")
 			if err != nil {
 				t.Fatal(err)
