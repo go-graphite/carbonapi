@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -134,6 +136,15 @@ func TestStrictRangeRateInfoDifferential(t *testing.T) {
 	}
 	ordinary := selectDemandMux(t, fixture(false, false), 10)
 	enhanced := selectDemandMux(t, fixture(true, false), 0)
+	server := httptest.NewServer(fixture(true, false))
+	t.Cleanup(server.Close)
+	localAPI, err := NewWithBackendTransport(server.URL, server.Client().Transport, []string{"demo"}, 0,
+		DiscoveryOptions{}, QueryLimits{MaxSamples: math.MaxInt}, FrontendOptions{Engine: "strict"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := http.NewServeMux()
+	localAPI.RegisterQueries(local, "")
 	oldBackend := selectDemandMux(t, fixture(false, false), 0)
 	tampered := selectDemandMux(t, fixture(true, true), 0)
 	stock := demandTestAPI(t, "prometheus", 0, fixture(false, false))
@@ -145,7 +156,7 @@ func TestStrictRangeRateInfoDifferential(t *testing.T) {
 			"query": {expression}, "start": {"10"}, "end": {"12"}, "step": {"1"},
 		}}
 	}
-	for _, mux := range []*http.ServeMux{enhanced, oldBackend, tampered} {
+	for _, mux := range []*http.ServeMux{enhanced, local, oldBackend, tampered} {
 		if got := query("demo_alpha").serve(mux); got.Code != http.StatusOK {
 			t.Fatalf("warmup: %d %s", got.Code, got.Body)
 		}
@@ -187,7 +198,7 @@ func TestStrictRangeRateInfoDifferential(t *testing.T) {
 				name string
 				mux  *http.ServeMux
 				hint bool
-			}{{"enhanced", enhanced, true}, {"without token", oldBackend, false}} {
+			}{{"enhanced", enhanced, true}, {"explicit transport", local, true}, {"without token", oldBackend, false}} {
 				startOffers, startHints, startReads := offers.Load(), hinted.Load(), reads.Load()
 				got := req.serve(item.mux)
 				if got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {

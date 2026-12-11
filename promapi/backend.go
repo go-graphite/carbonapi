@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
-	"github.com/go-graphite/carbonapi/zipper/types"
 )
 
 type backend struct {
@@ -26,41 +25,11 @@ type backend struct {
 	cacheIndex   int
 }
 
-func selectBackends(urls []string, groups []types.BackendServer) ([]backend, error) {
-	clients := make(map[string]*http.Client)
-	for _, group := range groups {
-		provider, ok := group.(interface{ PrometheusHTTPClient() *http.Client })
-		if !ok {
-			continue
-		}
-		client := *provider.PrometheusHTTPClient()
-		// Tenant headers and request bodies belong to the configured endpoint.
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		for _, address := range group.Backends() {
-			key := strings.TrimRight(address, "/")
-			if _, ok := clients[key]; ok {
-				clients[key] = nil // Ambiguous transport settings for this URL.
-			} else {
-				clients[key] = &client
-			}
-		}
+func newBackend(address string, client *http.Client, cacheIndex int) backend {
+	return backend{
+		url: strings.TrimRight(address, "/"), client: client, cacheIndex: cacheIndex,
+		capabilities: new(atomic.Uint32), rangeKey: new(atomic.Pointer[[ed25519.PublicKeySize]byte]),
 	}
-	backends := make([]backend, 0, len(urls))
-	for _, address := range urls {
-		base := strings.TrimRight(address, "/")
-		client, ok := clients[base]
-		if !ok {
-			return nil, fmt.Errorf("prometheus backend %q is not a configured v2 or v3 upstream", base)
-		}
-		if client == nil {
-			return nil, fmt.Errorf("prometheus backend %q matches multiple upstreams", base)
-		}
-		backends = append(backends, backend{
-			url: base, client: client, capabilities: new(atomic.Uint32),
-			rangeKey: new(atomic.Pointer[[ed25519.PublicKeySize]byte]), cacheIndex: len(backends),
-		})
-	}
-	return backends, nil
 }
 
 func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, visit func(promwire.Series) error) error {
@@ -69,6 +38,9 @@ func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, v
 
 func selectDecoder(req promwire.SelectRequest, visit func(promwire.Series) error) func(io.Reader) error {
 	return func(body io.Reader) error {
+		if rows, ok := body.(SelectRows); ok {
+			return rows.ReadSelectRows(visit)
+		}
 		if req.AcceptXOR {
 			return promwire.ReadChunkSelectResponse(body, visit)
 		}

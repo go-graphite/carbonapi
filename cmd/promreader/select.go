@@ -1,0 +1,137 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+
+	"github.com/go-graphite/carbonapi/promapi"
+	"github.com/go-graphite/go-carbon/prom"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/prompb"
+)
+
+type localSelectTransport struct {
+	selectRows func(http.ResponseWriter, *http.Request) (*prom.SelectResponse, *prom.LimitError)
+	wire       http.RoundTripper
+}
+
+func (t localSelectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Range results and XOR chunks use their existing wire decoders.
+	if req.Method != http.MethodPost || req.URL.Path != prom.SelectPath || req.GetBody == nil ||
+		req.Header.Get(prom.SelectAggregateHeader) == prom.SelectRangePushdownMode ||
+		req.Header.Get(prom.SelectChunksHeader) != "" || req.Header.Get("Accept-Encoding") != "" {
+		return t.wire.RoundTrip(req)
+	}
+	defer req.Body.Close()
+	r := req.Clone(req.Context())
+	r.RequestURI = req.URL.RequestURI()
+	r.RemoteAddr = "127.0.0.1:0"
+	w := &selectResponseWriter{header: make(http.Header)}
+	result, _ := t.selectRows(w, r)
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.status != http.StatusOK {
+		return &http.Response{StatusCode: w.status, Header: w.header, Body: io.NopCloser(&w.body)}, nil
+	}
+	if result == nil || !canReadLocalRows(r, result) {
+		retry := req.Clone(req.Context())
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		retry.Body = body
+		return t.wire.RoundTrip(retry)
+	}
+	return &http.Response{
+		StatusCode: w.status, Header: w.header,
+		Body: &localRows{ReadCloser: http.NoBody, ctx: req.Context(), rows: result.Series},
+	}, nil
+}
+
+func canReadLocalRows(r *http.Request, result *prom.SelectResponse) bool {
+	histograms := r.Header.Get(prom.SelectHistogramsHeader) == "1"
+	for _, row := range result.Series {
+		if row.Packed != nil || len(row.XORChunks) != 0 {
+			return false
+		}
+		if !histograms {
+			for _, sample := range row.Samples {
+				if sample.Histogram != nil {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// Keep diagnostics within the frontend's error-read budget. A successful wire
+// response is streamed by the loopback transport when the typed path declines.
+type selectResponseWriter struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (w *selectResponseWriter) Header() http.Header { return w.header }
+
+func (w *selectResponseWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *selectResponseWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	if w.status != http.StatusOK {
+		_, _ = w.body.Write(p[:min(len(p), 4097-w.body.Len())])
+	}
+	return len(p), nil
+}
+
+type localRows struct {
+	io.ReadCloser
+	ctx  context.Context
+	rows []prom.SelectSeries
+}
+
+func (r *localRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
+	rows := r.rows
+	r.rows = nil
+	for i, row := range rows {
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
+		rows[i] = prom.SelectSeries{}
+		out := promapi.SelectRow{Labels: make([]promapi.SelectLabel, 0, row.Labels.Len())}
+		row.Labels.Range(func(label labels.Label) {
+			out.Labels = append(out.Labels, promapi.SelectLabel{Name: label.Name, Value: label.Value})
+		})
+		if len(row.Samples) > 0 {
+			out.Samples = make([]promapi.SelectSample, len(row.Samples))
+			for j, sample := range row.Samples {
+				p := &out.Samples[j]
+				p.Timestamp, p.Value = sample.Timestamp, sample.Value
+				if h := sample.Histogram; h != nil {
+					if h.Float != nil {
+						histogram := prompb.FromFloatHistogram(sample.Timestamp, h.Float)
+						p.Histogram = &histogram
+					} else {
+						histogram := prompb.FromIntHistogram(sample.Timestamp, h.Int)
+						p.Histogram = &histogram
+					}
+				}
+			}
+		}
+		if err := visit(out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
