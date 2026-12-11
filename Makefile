@@ -37,6 +37,11 @@ test_nocairo_norace:
 vet:
 	$(GO) vet
 
+.PHONY: vendor
+vendor:
+	$(GO) mod vendor
+	@set -e; while IFS= read -r patch; do git apply "patches/$$patch"; done < patches/series
+
 install:
 	mkdir -p $(DESTDIR)/usr/bin/
 	mkdir -p $(DESTDIR)/usr/share/carbonapi/
