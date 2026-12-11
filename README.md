@@ -127,9 +127,7 @@ Golang compatibility matrix:
 | 1.21           | 0.17.0                           |
 | 1.24           | 0.18.1                           |
 
-Overall rule of thumb is that carbonapi supports last 2 major go versions. E.x. at this moment Go 1.22 and 1.21 are supported.
-
-You can verify current versions that are being tested in [CI Configuration](https://github.com/go-graphite/carbonapi/blob/main/.github/workflows/tests.yml#L14).
+Building the current branch requires Go 1.26.0 or newer. [CI](.github/workflows/tests.yml) tests the Go 1.26 release series and the latest stable Go release. See [BUILD.md](BUILD.md) for build instructions.
 
 *CarbonAPI* uses protobuf-based protocol to talk with underlying storages. For current version the compatibility list is:
 
