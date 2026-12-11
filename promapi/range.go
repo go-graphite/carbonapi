@@ -32,7 +32,7 @@ func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant strin
 		return
 	}
 	if maxPoints := a.limits.MaxPoints; maxPoints > 0 && rangeIntervals(start, end, step) >= int64(maxPoints) {
-		a.writeEvaluationError(w, exceededQueryLimit("max_points_per_query", "max-points-per-query", maxPoints), frontend)
+		a.writeEvaluationError(w, exceededQueryLimit("max_points_per_query", "max-points-per-query", maxPoints))
 		return
 	}
 	ctx, cancel, opts := a.queryOptions(w, r, frontend)
@@ -56,7 +56,7 @@ func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant strin
 	stmt := query.Statement().(*parser.EvalStmt)
 
 	if err := a.limits.validateQuery(stmt, !frontend && r.Form.Get("lookback_delta") != ""); err != nil {
-		a.writeEvaluationError(w, err, frontend)
+		a.writeEvaluationError(w, err)
 		return
 	}
 	release, ok := a.admit(w, ctx, tenant, true)
@@ -65,7 +65,7 @@ func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant strin
 	}
 	defer release()
 	format := negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ","))
-	cache := a.resultsCache != nil && a.limits.MaxEstimatedMemoryConsumptionPerQuery == 0 &&
+	cache := a.resultsCache != nil && a.limits.MaxEstimatedMemoryConsumptionPerQuery == 0 && a.limits.MaxFetchedChunkBytes == 0 &&
 		format != queryUnsupported && limit == 0 && (frontend || r.Form.Get("timeout") == "") &&
 		!queryCacheDisabled(r) && cacheableRangeExpression(stmt.Expr)
 	result := a.splitRange(ctx, q, opts, expression, stmt, frontend, cache)

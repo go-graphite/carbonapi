@@ -211,7 +211,7 @@ func (a *API) queryInstant(w http.ResponseWriter, r *http.Request, tenant string
 	}
 	defer query.Close()
 	if err := a.limits.validateQuery(query.Statement().(*parser.EvalStmt), !frontend && r.Form.Get("lookback_delta") != ""); err != nil {
-		a.writeEvaluationError(w, err, frontend)
+		a.writeEvaluationError(w, err)
 		return
 	}
 	release, ok := a.admit(w, ctx, tenant, true)

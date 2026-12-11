@@ -103,8 +103,8 @@ func TestStrictRangeGroupingDifferential(t *testing.T) {
 				return result{w.Code, w.Body.String(), q.Stats().Samples, bits}
 			}
 			want, got := run(true), run(false)
-			if tc.maxSamples != 0 && want.status != http.StatusUnprocessableEntity {
-				t.Fatalf("slow path did not reach sample limit: %d %s", want.status, want.body)
+			if tc.maxSamples != 0 && want.status != http.StatusOK {
+				t.Fatalf("strict evaluator applied the Prometheus sample limit: %d %s", want.status, want.body)
 			}
 			if tc.annotation != "" && !strings.Contains(want.body, tc.annotation) {
 				t.Fatalf("ordinary evaluator omitted %q: %s", tc.annotation, want.body)

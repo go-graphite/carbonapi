@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -73,6 +74,26 @@ func selectDecoder(req promwire.SelectRequest, visit func(promwire.Series) error
 		}
 		return promwire.ReadSelectResponse(body, visit)
 	}
+}
+
+const selectChunkBytesHeader = "X-Prom-Select-Chunk-Bytes"
+
+func (b backend) selectWithChunkBytes(ctx context.Context, req promwire.SelectRequest, remaining *int64, visit func(promwire.Series) error) error {
+	return b.readSelectWithCapabilities(ctx, selectPath, req, selectDecoder(req, visit), 0, 0, func(header http.Header) error {
+		values := header.Values(selectChunkBytesHeader)
+		if len(values) != 1 {
+			return errors.New("select backend did not confirm source chunk byte accounting")
+		}
+		n, err := strconv.ParseInt(values[0], 10, 64)
+		if err != nil || n < 0 {
+			return errors.New("invalid select source chunk byte count")
+		}
+		if n > *remaining {
+			return fetchedChunkBytesLimitError(req.MaxChunkBytes)
+		}
+		*remaining -= n
+		return nil
+	})
 }
 
 const selectCapabilitiesHeader = "X-Prom-Select-Capabilities"
@@ -191,6 +212,9 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	}
 	r.Header.Set("Content-Type", promwire.ContentType)
 	r.Header.Set(TenantHeader, req.Tenant)
+	if req.MaxChunkBytes > 0 {
+		r.Header.Set(selectChunkBytesHeader, strconv.FormatInt(req.MaxChunkBytes, 10))
+	}
 	if req.KeepSourceSeries {
 		r.Header.Set("X-Prom-Select-Metadata", "chunks")
 	}
@@ -239,6 +263,10 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 		var message string
 		if len(body) <= 4096 {
 			message = strings.TrimSuffix(string(body), "\n")
+		}
+		if req.MaxChunkBytes > 0 && resp.StatusCode == http.StatusBadRequest &&
+			message == fmt.Sprintf("per-tenant limit exceeded: max_fetched_chunk_bytes_per_query (limit: %d)", req.MaxChunkBytes) {
+			return fetchedChunkBytesLimitError(req.MaxChunkBytes)
 		}
 		if path == selectPath && !req.LabelsOnly &&
 			backendSeriesLimit(message) == 0 && message != backendQueryTimeout {

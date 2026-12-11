@@ -538,7 +538,8 @@ before merging or serializing it.
 | --- | --- | --- |
 | `prometheus.query_timeout` | Deadline for a query, including all range splits. A direct caller can request a shorter deadline. | `2m` |
 | `prometheus.max_fetched_series_per_query` | Maximum distinct series returned by an upstream selector across all configured stores. | No additional ceiling. |
-| `prometheus.max_samples_per_query` | Sample ceiling for one engine evaluation. | 50,000,000 |
+| `prometheus.max_samples_per_query` | Sample ceiling for Prometheus evaluation, including strict-engine fallback queries. Strict evaluation uses the estimated memory policy. | 50,000,000 |
+| `prometheus.max_fetched_chunk_bytes_per_query` | Maximum store-gateway protobuf bytes of original source chunks fetched for one selector. Requires a backend that reports source chunk bytes. Zero disables the limit. | 0 |
 | `prometheus.max_estimated_memory_consumption_per_query` | Estimated memory ceiling in bytes for one strict engine evaluation. | 0 (disabled) |
 | `prometheus.max_points_per_query` | Maximum evaluation points per range series, in addition to the API's resolution guard. | No additional ceiling. |
 | `prometheus.max_query_length` | Maximum requested range or selector time span. | No additional ceiling. |

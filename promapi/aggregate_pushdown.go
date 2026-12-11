@@ -34,7 +34,7 @@ type selectDemand struct {
 // cannot reproduce the evaluator's intermediate sample and memory peaks.
 func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int) {
 	if q.remoteRead || q.splitBudget != nil || len(q.backends) != 1 ||
-		q.limits.MaxFetchedSeries != 0 || sampleLimit != math.MaxInt {
+		q.limits.MaxFetchedSeries != 0 || q.limits.MaxFetchedChunkBytes != 0 || sampleLimit != math.MaxInt {
 		return
 	}
 	grid := promwire.SelectAggregate{

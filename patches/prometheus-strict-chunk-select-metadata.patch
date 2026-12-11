@@ -1,0 +1,57 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1191,6 +1191,16 @@
+ 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
+ 	// the variable.
+ 	var evalRange time.Duration
++	type chunkSelectMetadata interface {
++		ChunkSelectMetadataEnabled() bool
++		ChunkSelectEmpty(context.Context, parser.Expr, map[*parser.VectorSelector]*storage.SelectHints) bool
++	}
++	var selectorHints map[*parser.VectorSelector]*storage.SelectHints
++	var selectSeriesFor []func(bool)
++	metadata, checkMetadata := querier.(chunkSelectMetadata)
++	if strictCompatibility && checkMetadata && metadata.ChunkSelectMetadataEnabled() && !meterSteps && !ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval {
++		selectorHints = make(map[*parser.VectorSelector]*storage.SelectHints)
++	}
+ 
+ 	parser.Inspect(s.Expr, func(node parser.Node, path []parser.Node) error {
+ 		switch n := node.(type) {
+@@ -1237,16 +1247,34 @@
+ 				}
+ 			}
+ 			evalRange = 0
+-			if strictCompatibility && mqeDefersSelector(n, path) {
+-				n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: selectSeries}
++			deferSelect := strictCompatibility && mqeDefersSelector(n, path)
++			open := func(empty bool) {
++				switch {
++				case empty:
++					n.UnexpandedSeriesSet = storage.EmptySeriesSet()
++				case deferSelect:
++					n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: selectSeries}
++				default:
++					n.UnexpandedSeriesSet = selectSeries()
++				}
++			}
++			if selectorHints == nil {
++				open(false)
+ 			} else {
+-				n.UnexpandedSeriesSet = selectSeries()
++				selectorHints[n] = hints
++				selectSeriesFor = append(selectSeriesFor, open)
+ 			}
+ 		case *parser.MatrixSelector:
+ 			evalRange = n.Range
+ 		}
+ 		return nil
+ 	})
++	if selectorHints != nil {
++		empty := metadata.ChunkSelectEmpty(ctx, s.Expr, selectorHints)
++		for _, open := range selectSeriesFor {
++			open(empty)
++		}
++	}
+ }
+ 
+ // mqeDefersSelector leaves demand-sensitive operands for the evaluator to open.
