@@ -549,6 +549,45 @@ Zero uses the documented defaults. Frontend query responses negotiate gzip and
 include `Vary: Accept-Encoding`. Direct queries, discovery and query formatting
 use the native origin and encoding policy. Graphite uses its existing middleware.
 
+### Build information and cardinality
+
+Grafana can discover a Mimir-compatible data source with an unauthenticated
+GET to `/api/v1/status/buildinfo` or `/prometheus/api/v1/status/buildinfo`.
+CarbonAPI also serves the discovery response at
+`/alertmanager/api/v1/status/buildinfo` for Alertmanager clients. The
+`prometheus.build_info` settings describe the identity and features exposed by
+the deployment. Application and version default to `Grafana Mimir` and
+`3.0.1`. Set `revision`, `branch`, `go_version`, and the applicable
+`features` strings when migrating an existing compatible endpoint.
+
+With `prometheus.cardinality_analysis_enabled: true`, both mounts serve
+`cardinality/label_names`, `cardinality/label_values`,
+`cardinality/active_series`, and
+`cardinality/active_native_histogram_metrics`. The requests use the same
+configured tenant allowlist. On go-carbon, enable the auxiliary protocol with
+`[v2.prom-query] auxiliary-enabled = true`. Cardinality measures the ingestion
+head. An upstream serving only historical blocks reports empty head results.
+
+```yaml
+prometheus:
+  enabled: true
+  backends: ['http://127.0.0.1:8082']
+  allowed_tenants: ['demo']
+  cardinality_analysis_enabled: true
+  build_info:
+    features:
+      query_sharding: "false"
+```
+
+For example, GET
+`/prometheus/api/v1/cardinality/label_values?label_names%5B%5D=job&count_method=active&limit=5`
+with `X-Scope-OrgID: demo` to see the busiest active job values. Use
+`count_method=inmemory` to count the resident head. Available ceilings are
+`cardinality_analysis_max_results` (500),
+`label_values_max_cardinality_label_names_per_request` (100),
+`label_names_and_values_results_max_size_bytes` (400 MiB for distinct labels),
+and `active_series_results_max_size_bytes` (400 MiB for active label sets).
+
 ### Prometheus engine
 
 The default `prometheus.engine: prometheus` uses the serial evaluator. Set

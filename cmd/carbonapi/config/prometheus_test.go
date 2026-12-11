@@ -50,6 +50,16 @@ func TestPrometheusConfig(t *testing.T) {
   max_total_query_length: 4h
   max_partial_query_length: 1h
   max_query_expression_size_bytes: 4096
+  cardinality_analysis_enabled: true
+  cardinality_analysis_max_results: 50
+  label_values_max_cardinality_label_names_per_request: 10
+  label_names_and_values_results_max_size_bytes: 2048
+  active_series_results_max_size_bytes: 4096
+  build_info:
+    application: 'Example'
+    version: '1.2.3'
+    features:
+      federated_rules: 'false'
   admission:
     max_concurrent_queries: 16
     max_concurrent_queries_per_tenant: 4
@@ -80,6 +90,12 @@ func TestPrometheusConfig(t *testing.T) {
 		},
 		Frontend: promapi.FrontendOptions{
 			Engine: "parallel",
+			Cardinality: promapi.CardinalityOptions{
+				Enabled: true, MaxResults: 50, MaxLabelNames: 10, MaxLabelResultsBytes: 2048, MaxActiveSeriesBytes: 4096,
+			},
+			BuildInfo: promapi.BuildInfo{
+				Application: "Example", Version: "1.2.3", Features: promapi.BuildInfoFeatures{FederatedRules: "false"},
+			},
 			Admission: promapi.AdmissionOptions{
 				MaxConcurrentQueries: 16, MaxConcurrentQueriesPerTenant: 4, MaxQueuedQueries: 64, MaxQueuedQueriesPerTenant: 16,
 			},

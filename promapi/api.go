@@ -30,17 +30,19 @@ const (
 
 // API serves the JSON query endpoints with a patched Prometheus engine.
 type API struct {
-	engine        *promql.Engine
-	backends      []backend
-	tenants       map[string]struct{}
-	splitInterval time.Duration
-	discovery     DiscoveryOptions
-	limits        QueryLimits
-	admission     *queryAdmission
-	coalescer     *queryCoalescer
-	parser        parser.Parser
-	resultsCache  *resultsCache
-	engineMode    string
+	engine             *promql.Engine
+	backends           []backend
+	tenants            map[string]struct{}
+	splitInterval      time.Duration
+	discovery          DiscoveryOptions
+	limits             QueryLimits
+	admission          *queryAdmission
+	coalescer          *queryCoalescer
+	parser             parser.Parser
+	resultsCache       *resultsCache
+	engineMode         string
+	buildInfo          BuildInfo
+	cardinalityOptions CardinalityOptions
 }
 
 // FrontendOptions controls optional scheduling and reuse across Prometheus
@@ -50,6 +52,8 @@ type FrontendOptions struct {
 	Coalesce     CoalesceOptions     `mapstructure:"coalesce"`
 	ParseCache   ParseCacheOptions   `mapstructure:"parse_cache"`
 	ResultsCache ResultsCacheOptions `mapstructure:"results_cache"`
+	BuildInfo    BuildInfo           `mapstructure:"build_info"`
+	Cardinality  CardinalityOptions  `mapstructure:",squash"`
 	// Engine selects serial Prometheus, parallel ranges, or strict compatibility.
 	Engine string `mapstructure:"engine"`
 }
@@ -69,7 +73,10 @@ func (o FrontendOptions) Validate() error {
 	if err := o.ParseCache.Validate(); err != nil {
 		return err
 	}
-	return o.ResultsCache.Validate()
+	if err := o.ResultsCache.Validate(); err != nil {
+		return err
+	}
+	return o.Cardinality.Validate()
 }
 
 // New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
@@ -135,6 +142,7 @@ func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer
 		engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery, limits: limits,
 		admission: newQueryAdmission(frontend.Admission), coalescer: newQueryCoalescer(frontend.Coalesce), parser: p,
 		resultsCache: newResultsCache(frontend.ResultsCache), engineMode: frontend.Engine,
+		buildInfo: frontend.BuildInfo.defaults(), cardinalityOptions: frontend.Cardinality.defaults(),
 	}, nil
 }
 
@@ -230,14 +238,18 @@ func (a *API) parseQueryForm(w http.ResponseWriter, r *http.Request) (string, bo
 }
 
 func parsePrometheusForm(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, maxQueryFormSize)
-	}
-	if err := r.ParseForm(); err != nil {
+	if err := parseBoundedForm(w, r); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_data", err)
 		return false
 	}
 	return true
+}
+
+func parseBoundedForm(w http.ResponseWriter, r *http.Request) error {
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, maxQueryFormSize)
+	}
+	return r.ParseForm()
 }
 
 func writeUnauthorized(w http.ResponseWriter) {
