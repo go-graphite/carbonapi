@@ -36,7 +36,8 @@ type rangeSumInput struct {
 type rangeSumGroup struct {
 	output      Series
 	points      []rangeSumPoint
-	last, order int
+	first, last int
+	order       int
 }
 
 type rangeSumPoint struct {
@@ -99,17 +100,32 @@ func (ev *evaluator) prepareRangeSum(ctx context.Context, call *parser.Call, ser
 		key, buf = generateGroupingKey(metric, sum.agg.Grouping, false, buf)
 		group := groups[key]
 		if group == nil {
-			group = &rangeSumGroup{output: Series{DropName: true}}
+			group = &rangeSumGroup{output: Series{DropName: true}, first: i}
 			groups[key] = group
 			ordered = append(ordered, group)
 		}
 		group.last = i
 		input[i] = rangeSumInput{metric: metric, group: group}
 	}
-	// A nearly one-to-one aggregation would allocate a grid for each input.
-	// Keep the fallback for that shape and for particularly large grids.
-	if len(groups) > len(series)/2 || len(groups) > (16<<20)/steps {
+	if len(groups) == len(series) {
 		return nil
+	}
+	// A grid is reused after its last input. Bound the scratch space by
+	// the number of groups open at once, accounting for interleaved inputs.
+	maxOpen := min(len(series)/2, (16<<20)/steps)
+	if len(groups) > maxOpen {
+		open := 0
+		for i, s := range input {
+			if s.group.first == i {
+				open++
+				if open > maxOpen {
+					return nil
+				}
+			}
+			if s.group.last == i {
+				open--
+			}
+		}
 	}
 	sum.input, sum.groups, sum.steps = input, ordered, steps
 	return sum
@@ -148,9 +164,10 @@ func (s *rangeSum) finishSeries(ev *evaluator, i, count int) {
 			n++
 		}
 	}
+	group.output.Floats = ev.getFPointSliceExact(n)
 	for step, p := range group.points {
 		if p.seen {
-			ev.addToSeries(&group.output, ev.startTimestamp+int64(step)*ev.interval, p.value+p.correction, nil, n)
+			group.output.Floats = append(group.output.Floats, FPoint{T: ev.startTimestamp + int64(step)*ev.interval, F: p.value + p.correction})
 		}
 	}
 	clear(group.points)

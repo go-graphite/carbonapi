@@ -17,6 +17,7 @@ import (
 	"context"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/prometheus/prometheus/promql/parser"
@@ -121,6 +122,9 @@ func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt
 		parser.Inspect(expr, func(n parser.Node, _ []parser.Node) error {
 			if vs, ok := n.(*parser.VectorSelector); ok {
 				vs.Series = selectors[j].Series
+				// Preflight has expanded this set. Workers only read its
+				// aggregate marker, so they do not aggregate those groups again.
+				vs.UnexpandedSeriesSet = selectors[j].UnexpandedSeriesSet
 				j++
 			}
 			return nil
@@ -221,36 +225,69 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 			return false
 		}
 	}
-	steps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
-	groups := make([][]int, len(output))
-	for i, g := range seriesToResult {
-		groups[g] = append(groups[g], i)
+	steps := ev.numSteps()
+	// Link each group's members in input order without allocating a slice
+	// per group. Zero terminates a list. A member is encoded as its index + 1.
+	groups := make([]int, len(output))
+	next := make([]int, len(input))
+	for i := len(seriesToResult) - 1; i >= 0; i-- {
+		g := seriesToResult[i]
+		next[i], groups[g] = groups[g], i+1
 	}
+
 	type accumulator struct {
 		value, correction float64
-		seen, dropName    bool
+		generation        int
+		dropName          bool
 	}
 	values := make([]accumulator, steps)
-	for g, indices := range groups {
+	var occupied []int
+	for g, head := range groups {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
 		}
-		clear(values)
-		for j, i := range indices {
-			if j%256 == 0 {
+		generation := g + 1
+		occupied = occupied[:0]
+		full := head != 0 && len(input[head-1].Floats) == steps
+		one := op == parser.COUNT || op == parser.GROUP
+		if full {
+			s := &input[head-1]
+			for i, p := range s.Floats {
+				v := p.F
+				if one {
+					v = 1
+				}
+				values[i] = accumulator{value: v, generation: generation, dropName: s.DropName}
+			}
+			head = next[head-1]
+		}
+		for member, ordinal := head, 0; member != 0; member, ordinal = next[member-1], ordinal+1 {
+			if ordinal%256 == 0 {
 				if err := contextDone(ctx, "expression evaluation"); err != nil {
 					ev.error(err)
 				}
 			}
-			s := &input[i]
-			for _, p := range s.Floats {
-				index := int((p.T - ev.startTimestamp) / ev.interval)
+			s := &input[member-1]
+			points := s.Floats
+			if len(points) == 0 {
+				continue
+			}
+			first := int((points[0].T - ev.startTimestamp) / ev.interval)
+			last := int((points[len(points)-1].T - ev.startTimestamp) / ev.interval)
+			contiguous := last-first+1 == len(points)
+			for i, p := range points {
+				index := first + i
+				if !contiguous {
+					index = int((p.T - ev.startTimestamp) / ev.interval)
+				}
 				a := &values[index]
-				if !a.seen {
-					*a = accumulator{value: p.F, seen: true, dropName: s.DropName}
-					if op == parser.COUNT || op == parser.GROUP {
-						a.value = 1
+				if a.generation != generation {
+					occupied = append(occupied, index)
+					v := p.F
+					if one {
+						v = 1
 					}
+					*a = accumulator{value: v, generation: generation, dropName: s.DropName}
 					continue
 				}
 				a.dropName = a.dropName || s.DropName
@@ -270,16 +307,31 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 				}
 			}
 		}
-		for i, a := range values {
-			if !a.seen {
-				continue
+		s := &output[g]
+		count := len(occupied)
+		if full {
+			count = steps
+		} else {
+			slices.Sort(occupied)
+		}
+		if count == 0 {
+			continue
+		}
+		if s.Floats == nil {
+			s.Floats = ev.getFPointSliceExact(count)
+		}
+		for i := range count {
+			index := i
+			if !full {
+				index = occupied[i]
 			}
+			a := &values[index]
 			v := a.value
 			if op == parser.SUM {
 				v += a.correction
 			}
-			ev.addToSeries(&output[g], ev.startTimestamp+int64(i)*ev.interval, v, nil, steps)
-			output[g].DropName = a.dropName
+			s.Floats = append(s.Floats, FPoint{T: ev.startTimestamp + int64(index)*ev.interval, F: v})
+			s.DropName = a.dropName
 		}
 	}
 	return true

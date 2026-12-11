@@ -35,3 +35,12 @@ prometheus-subquery-empty-steps.patch
 prometheus-release-subquery-inputs.patch
 prometheus-bound-range-point-pool.patch
 prometheus-reuse-single-input-sum-points.patch
+prometheus-ordered-float-counters.patch
+prometheus-join-key-demand.patch
+prometheus-reuse-subquery-floats.patch
+prometheus-pair-range-binary.patch
+prometheus-aggregate-occupied-steps.patch
+prometheus-count-window-appends.patch
+prometheus-range-join-key-lookup.patch
+prometheus-aggregate-pushdown-result.patch
+prometheus-reuse-counter-windows.patch

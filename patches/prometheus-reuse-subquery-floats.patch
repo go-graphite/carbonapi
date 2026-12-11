@@ -1,0 +1,136 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2058,23 +2058,26 @@
+ 		seriesToResult[i] = groupCount - 1 - seriesToResult[i]
+ 	}
+ 	if ev.strictCompatibility && ev.inSubquery && ev.memory == nil && !ev.disableRangeFastPaths && aggExpr.Op == parser.SUM {
+-		// With one float input, every output point follows consumption of the
+-		// point it replaces. Preserve the regular aggregation and its sample
+-		// accounting, while transferring ownership of the points to the result.
++		// The output has at most one point per step. A dense float input
++		// always advances before the output overwrites a point. A sparse
++		// float input is also safe when it is the only member of its group.
++		steps := ev.numSteps()
+ 		owners := make([]int, len(result))
+ 		for i, group := range seriesToResult {
+-			if owners[group] == 0 {
++			owner := owners[group]
++			s := &origMatrix[i]
++			switch {
++			case owner > 0 && len(origMatrix[owner-1].Floats) == steps:
++			case len(s.Histograms) == 0 && (owner == 0 || len(s.Floats) == steps):
+ 				owners[group] = i + 1
+-			} else {
++			default:
+ 				owners[group] = -1
+ 			}
+ 		}
+ 		for i, owner := range owners {
+ 			if owner > 0 {
+ 				s := &origMatrix[owner-1]
+-				if len(s.Histograms) == 0 {
+-					result[i].Floats, s.Floats = s.Floats[:0], nil
+-				}
++				result[i].Floats, s.Floats = s.Floats[:0], nil
+ 			}
+ 		}
+ 	}
+@@ -3225,7 +3228,7 @@
+ 					ev.error(ErrTooManySamples(env))
+ 				}
+ 				if len(outputFloats) > 0 {
+-					ss.Floats = append(ev.getFPointSlice(floatCount), outputFloats...)
++					ss.Floats = append(ev.getFPointSliceExact(floatCount), outputFloats...)
+ 				}
+ 				mat = append(mat, ss)
+ 				prevSS = &mat[len(mat)-1]
+@@ -3233,6 +3236,13 @@
+ 			}
+ 			if sum != nil {
+ 				sum.finishSeries(ev, i, floatCount)
++			}
++			if ev.strictCompatibility && !ev.disableRangeFastPaths && matrixFromSubquery && ev.memory == nil && ev.memoryPlan == nil {
++				// The synthetic selector's float points are private to this
++				// call. All windows have copied the points they needed.
++				input := s.(*StorageSeries)
++				putFPointSlice(input.series.Floats, ev.strictCompatibility)
++				input.series.Floats = nil
+ 			}
+ 			ev.samplesStats.UpdatePeak(ev.currentSamples)
+ 
+@@ -3672,6 +3682,14 @@
+ 	}
+ 	return pools
+ }()
++
++// getFPointSliceExact allocates oversized buffers once when their count is known.
++func (ev *evaluator) getFPointSliceExact(size int) []FPoint {
++	if size > maxPointsSliceSize {
++		return make([]FPoint, 0, size)
++	}
++	return ev.getFPointSlice(size)
++}
+ 
+ func (ev *evaluator) getFPointSlice(sz int) []FPoint {
+ 	if !ev.strictCompatibility {
+--- a/vendor/github.com/prometheus/prometheus/promql/range_sum.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_sum.go
+@@ -36,7 +36,8 @@
+ type rangeSumGroup struct {
+ 	output      Series
+ 	points      []rangeSumPoint
+-	last, order int
++	first, last int
++	order       int
+ }
+ 
+ type rangeSumPoint struct {
+@@ -99,17 +100,32 @@
+ 		key, buf = generateGroupingKey(metric, sum.agg.Grouping, false, buf)
+ 		group := groups[key]
+ 		if group == nil {
+-			group = &rangeSumGroup{output: Series{DropName: true}}
++			group = &rangeSumGroup{output: Series{DropName: true}, first: i}
+ 			groups[key] = group
+ 			ordered = append(ordered, group)
+ 		}
+ 		group.last = i
+ 		input[i] = rangeSumInput{metric: metric, group: group}
+ 	}
+-	// A nearly one-to-one aggregation would allocate a grid for each input.
+-	// Keep the fallback for that shape and for particularly large grids.
+-	if len(groups) > len(series)/2 || len(groups) > (16<<20)/steps {
++	if len(groups) == len(series) {
+ 		return nil
++	}
++	// A grid is reused after its last input. Bound the scratch space by
++	// the number of groups open at once, accounting for interleaved inputs.
++	maxOpen := min(len(series)/2, (16<<20)/steps)
++	if len(groups) > maxOpen {
++		open := 0
++		for i, s := range input {
++			if s.group.first == i {
++				open++
++				if open > maxOpen {
++					return nil
++				}
++			}
++			if s.group.last == i {
++				open--
++			}
++		}
+ 	}
+ 	sum.input, sum.groups, sum.steps = input, ordered, steps
+ 	return sum
+@@ -148,9 +164,10 @@
+ 			n++
+ 		}
+ 	}
++	group.output.Floats = ev.getFPointSliceExact(n)
+ 	for step, p := range group.points {
+ 		if p.seen {
+-			ev.addToSeries(&group.output, ev.startTimestamp+int64(step)*ev.interval, p.value+p.correction, nil, n)
++			group.output.Floats = append(group.output.Floats, FPoint{T: ev.startTimestamp + int64(step)*ev.interval, F: p.value + p.correction})
+ 		}
+ 	}
+ 	clear(group.points)

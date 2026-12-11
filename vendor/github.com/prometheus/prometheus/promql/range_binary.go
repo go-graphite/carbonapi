@@ -14,7 +14,9 @@
 package promql
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -68,6 +70,15 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 		return nil, false
 	}
 
+	// Keep the original bounded-scratch path for unusually long subquery grids.
+	if numSteps > 32768 {
+		return ev.rangeEvalFloatBinarySteps(ctx, expr, left, right, slots, byHash, swap), true
+	}
+	return ev.rangeEvalFloatBinaryPairs(ctx, expr, left, right, slots, byHash, swap, numSteps), true
+}
+
+func (ev *evaluator) rangeEvalFloatBinarySteps(ctx context.Context, expr *parser.BinaryExpr, left, right Matrix, slots []rangeBinarySeries, byHash map[uint64]int, swap bool) Matrix {
+	op, matching := expr.Op, expr.VectorMatching
 	// Each left point can produce at most one result. Write into the part
 	// of its slice already consumed by the cursor, preserving the original
 	// traversal order (after the same swap as VectorBinop).
@@ -147,25 +158,165 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 	for _, i := range byHash {
 		out = append(out, slots[i].Series)
 	}
-	return out, true
+	return out
+}
+
+// A contiguous run contributes a constant to the samples gathered (inputs) or
+// retained (outputs) at each step in the run. Record only its boundaries.
+// A full-grid run needs no per-step storage.
+type rangeBinarySampleCounts struct {
+	start, interval int64
+	steps           int
+	full            [2]int
+	deltas          [][2]int
+}
+
+func (c *rangeBinarySampleCounts) add(points []FPoint, output int) {
+	switch len(points) {
+	case 0:
+		return
+	case c.steps:
+		c.full[output]++
+		return
+	}
+	if c.deltas == nil {
+		c.deltas = make([][2]int, c.steps+1)
+	}
+	first := int((points[0].T - c.start) / c.interval)
+	last := int((points[len(points)-1].T - c.start) / c.interval)
+	if last-first+1 == len(points) {
+		c.deltas[first][output]++
+		c.deltas[last+1][output]--
+		return
+	}
+	for _, p := range points {
+		step := int((p.T - c.start) / c.interval)
+		c.deltas[step][output]++
+		c.deltas[step+1][output]--
+	}
+}
+
+func (c *rangeBinarySampleCounts) peak(samples int) int {
+	if c.deltas == nil {
+		return samples + c.full[0] + c.full[1]*c.steps
+	}
+	gathered, written := c.full[0], c.full[1]
+	peak := samples
+	for _, step := range c.deltas[:c.steps] {
+		gathered += step[0]
+		written += step[1]
+		samples += written
+		peak = max(peak, samples+gathered)
+	}
+	return peak
+}
+
+// Match one pair at a time after the plan has ruled out step-dependent errors.
+// A cursor visits only the pair's points. With a full right grid, its timestamp
+// determines the matching index directly, including across gaps on the left.
+func (ev *evaluator) rangeEvalFloatBinaryPairs(ctx context.Context, expr *parser.BinaryExpr, left, right Matrix, slots []rangeBinarySeries, byHash map[uint64]int, swap bool, numSteps int) Matrix {
+	if err := contextDone(ctx, "expression evaluation"); err != nil {
+		ev.error(err)
+	}
+	counts := rangeBinarySampleCounts{start: ev.startTimestamp, interval: ev.interval, steps: numSteps}
+	op, pos := expr.Op, expr.PositionRange()
+	scalarComparisonSwapped := expr.VectorMatching == nil && swap && op.IsComparisonOperator()
+	emitted := make([]int, 0, len(left))
+	for i, series := range left {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
+		}
+		points := series.Floats
+		counts.add(points, 0)
+		slot := &slots[i]
+		if slot.rightOrdinal < 0 {
+			putFPointSlice(points, ev.strictCompatibility)
+			continue
+		}
+		other := right[slot.rightOrdinal].Floats
+		result := points[:0]
+		j := 0
+		for k, p := range points {
+			if k%256 == 0 {
+				if err := contextDone(ctx, "expression evaluation"); err != nil {
+					ev.error(err)
+				}
+			}
+			switch {
+			case len(other) == numSteps && len(points) == numSteps:
+				j = k
+			case len(other) == numSteps:
+				j = int((p.T - ev.startTimestamp) / ev.interval)
+			default:
+				for j < len(other) && other[j].T < p.T {
+					j++
+				}
+				if j < len(other) && other[j].T != p.T {
+					continue
+				}
+			}
+			if j == len(other) {
+				break
+			}
+			lf, rf := p.F, other[j].F
+			if swap {
+				lf, rf = rf, lf
+			}
+			f, _, keep, _, _ := vectorElemBinop(op, lf, rf, nil, nil, pos, ev.strictCompatibility)
+			if expr.ReturnBool {
+				f = btos(keep)
+			} else if !keep {
+				continue
+			} else if scalarComparisonSwapped {
+				f = rf
+			}
+			result = append(result, FPoint{T: p.T, F: f})
+		}
+		if len(result) == 0 {
+			putFPointSlice(points, ev.strictCompatibility)
+			continue
+		}
+		slot.Floats = result
+		counts.add(result, 1)
+		emitted = append(emitted, i)
+	}
+	for _, series := range right {
+		counts.add(series.Floats, 0)
+		putFPointSlice(series.Floats, ev.strictCompatibility)
+	}
+	ev.samplesStats.UpdatePeak(counts.peak(ev.currentSamples))
+
+	// Preserve first-emission order, with left ordinal breaking ties, before
+	// assembling the same label-hash map as the step evaluator.
+	slices.SortStableFunc(emitted, func(i, j int) int {
+		return cmp.Compare(slots[i].Floats[0].T, slots[j].Floats[0].T)
+	})
+	for _, i := range emitted {
+		byHash[slots[i].hash] = i
+	}
+	out := make(Matrix, 0, len(byHash))
+	for _, i := range byHash {
+		out = append(out, slots[i].Series)
+	}
+	return out
 }
 
 func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix) ([]rangeBinarySeries, map[uint64]int, bool) {
 	matching := expr.VectorMatching
 	var rightBySignature map[string]int
-	var signature func(labels.Labels) string
+	var signature func(labels.Labels) []byte
 	if matching != nil {
 		if matching.FillValues.LHS != nil || matching.FillValues.RHS != nil {
 			return nil, nil, false
 		}
-		signature = vectorMatchKey(matching, make([]byte, 0, 1024), true)
+		signature = vectorMatchKeyBytes(matching, make([]byte, 0, 1024), true)
 		rightBySignature = make(map[string]int, len(right))
 		for i, series := range right {
 			key := signature(series.Metric)
-			if _, duplicate := rightBySignature[key]; duplicate {
+			if _, duplicate := rightBySignature[string(key)]; duplicate {
 				return nil, nil, false
 			}
-			rightBySignature[key] = i
+			rightBySignature[string(key)] = i
 		}
 	}
 
@@ -186,7 +337,7 @@ func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix
 			cached = cachedResultMetric{metric: metric, hash: metric.Hash()}
 		} else {
 			key := signature(series.Metric)
-			j, found := rightBySignature[key]
+			j, found := rightBySignature[string(key)]
 			if !found {
 				slot.rightOrdinal = -1
 				continue
@@ -195,7 +346,7 @@ func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix
 			if matching.Card == parser.CardOneToOne {
 				// A second left series for the same right series needs
 				// the step-level duplicate diagnostics.
-				rightBySignature[key] = -1
+				rightBySignature[string(key)] = -1
 				if j < 0 {
 					return nil, nil, false
 				}

@@ -632,6 +632,44 @@ func extrapolatedRate(vals Matrix, args parser.Expressions, enh *EvalNodeHelper,
 	return append(enh.Out, Sample{F: resultFloat, H: resultHistogram}), annos
 }
 
+// extrapolatedFloatCounter handles an ordinary float counter window with at
+// least two samples and no start timestamps. Keep the operation order in
+// extrapolatedRate, including adding reset corrections to the raw delta.
+func extrapolatedFloatCounter(points []FPoint, rangeStart, rangeEnd int64, lastReset int, rateSeconds float64) float64 {
+	first, last := points[0], points[len(points)-1]
+	delta := last.F - first.F
+	for i := 1; i <= lastReset; i++ {
+		if points[i].F < points[i-1].F {
+			delta += points[i-1].F
+		}
+	}
+	durationToStart := float64(first.T-rangeStart) / 1000
+	durationToEnd := float64(rangeEnd-last.T) / 1000
+	sampledInterval := float64(last.T-first.T) / 1000
+	average := sampledInterval / float64(len(points)-1)
+	threshold := average * 1.1
+	if durationToStart >= threshold {
+		durationToStart = average / 2
+	}
+	if delta > 0 && first.F >= 0 {
+		durationToZero := sampledInterval * (first.F / delta)
+		if durationToZero < durationToStart {
+			durationToStart = durationToZero
+		}
+	}
+	if durationToEnd >= threshold {
+		durationToEnd = average / 2
+	}
+	factor := 1.0
+	if sampledInterval != 0 {
+		factor = (sampledInterval + durationToStart + durationToEnd) / sampledInterval
+	}
+	if rateSeconds != 0 {
+		factor /= rateSeconds
+	}
+	return delta * factor
+}
+
 // histogramRate is a helper function for extrapolatedRate. It requires
 // points[0] to be a histogram. It returns nil if any other Point in points is
 // not a histogram or there are incompatibilities between histograms, and a warning

@@ -1,0 +1,154 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1867,7 +1867,7 @@
+ 		if ev.strictCompatibility && (matching.Card == parser.CardManyToOne || matching.Card == parser.CardOneToMany) {
+ 			enh.mqeExprs, enh.mqeMatrices = exprs, origMatrixes
+ 		}
+-		sigf := vectorMatchKey(matching, make([]byte, 0, 1024), ev.strictCompatibility)
++		sigf := vectorMatchKeyBytes(matching, make([]byte, 0, 1024), ev.strictCompatibility)
+ 
+ 		seriesHelpers = make([][]EvalSeriesHelper, len(exprs))
+ 		bufHelpers = make([][]EvalSeriesHelper, len(exprs))
+@@ -1879,14 +1879,14 @@
+ 			bufHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
+ 
+ 			for si, series := range matrixes[i] {
+-				strSig := sigf(series.Metric)
+-
+-				if sigOrd, ok := signatureToOrdinal[strSig]; ok {
++				sig := sigf(series.Metric)
++
++				if sigOrd, ok := signatureToOrdinal[string(sig)]; ok {
+ 					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd, seriesOrdinal: si + 1}
+ 					continue
+ 				}
+ 
+-				signatureToOrdinal[strSig] = enh.numSigs
++				signatureToOrdinal[string(sig)] = enh.numSigs
+ 				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs, seriesOrdinal: si + 1}
+ 				enh.numSigs++
+ 			}
+@@ -6517,12 +6517,19 @@
+ }
+ 
+ func vectorMatchKey(matching *parser.VectorMatching, buf []byte, reuseBuffer bool) func(labels.Labels) string {
++	key := vectorMatchKeyBytes(matching, buf, reuseBuffer)
++	return func(ls labels.Labels) string { return string(key(ls)) }
++}
++
++// The returned key shares the scratch buffer. Map lookups can use it directly
++// while insertions save their own string.
++func vectorMatchKeyBytes(matching *parser.VectorMatching, buf []byte, reuseBuffer bool) func(labels.Labels) []byte {
+ 	names := slices.Clone(matching.MatchingLabels)
+ 	if !matching.On {
+ 		names = append(names, labels.MetricName)
+ 	}
+ 	slices.Sort(names)
+-	return func(ls labels.Labels) string {
++	return func(ls labels.Labels) []byte {
+ 		key := buf
+ 		if matching.On {
+ 			key = ls.BytesWithLabels(key, names...)
+@@ -6532,22 +6539,22 @@
+ 		if reuseBuffer {
+ 			buf = key
+ 		}
+-		return string(key)
++		return key
+ 	}
+ }
+ 
+ func mqeBinaryMetadata(e *parser.BinaryExpr, left, right []labels.Labels) []labels.Labels {
+ 	matching := e.VectorMatching
+-	key := vectorMatchKey(matching, nil, true)
++	key := vectorMatchKeyBytes(matching, nil, true)
+ 	if e.Op == parser.LOR {
+ 		lastLeft := make(map[string]int, len(left))
+ 		for i, ls := range left {
+-			lastLeft[key(ls)] = i
++			lastLeft[string(key(ls))] = i
+ 		}
+ 		metadata := make([]labels.Labels, 0, len(left)+len(right))
+ 		nextLeft := 0
+ 		for _, ls := range right {
+-			if last, exists := lastLeft[key(ls)]; exists && last >= nextLeft {
++			if last, exists := lastLeft[string(key(ls))]; exists && last >= nextLeft {
+ 				metadata = append(metadata, left[nextLeft:last+1]...)
+ 				nextLeft = last + 1
+ 			}
+@@ -6570,11 +6577,11 @@
+ 	if e.Op.IsSetOperator() {
+ 		rightKeys := make(map[string]bool, len(right))
+ 		for _, ls := range right {
+-			rightKeys[key(ls)] = true
++			rightKeys[string(key(ls))] = true
+ 		}
+ 		var metadata []labels.Labels
+ 		for _, ls := range left {
+-			if e.Op != parser.LAND || rightKeys[key(ls)] {
++			if e.Op != parser.LAND || rightKeys[string(key(ls))] {
+ 				metadata = append(metadata, ls)
+ 			}
+ 		}
+@@ -6587,7 +6594,7 @@
+ 	oneGroups := make(map[string][]int, len(one))
+ 	for i, ls := range one {
+ 		k := key(ls)
+-		oneGroups[k] = append(oneGroups[k], i)
++		oneGroups[string(k)] = append(oneGroups[string(k)], i)
+ 	}
+ 	type output struct {
+ 		metric    labels.Labels
+@@ -6597,7 +6604,7 @@
+ 	indices := make(map[string]int, len(many))
+ 	enh := &EvalNodeHelper{}
+ 	for i, ls := range many {
+-		for _, j := range oneGroups[key(ls)] {
++		for _, j := range oneGroups[string(key(ls))] {
+ 			metric := computeResultMetric(ls, one[j], e.Op, matching, e.ReturnBool, enh)
+ 			k := metric.String()
+ 			if idx, exists := indices[k]; exists {
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -304,19 +304,19 @@
+ func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix) ([]rangeBinarySeries, map[uint64]int, bool) {
+ 	matching := expr.VectorMatching
+ 	var rightBySignature map[string]int
+-	var signature func(labels.Labels) string
++	var signature func(labels.Labels) []byte
+ 	if matching != nil {
+ 		if matching.FillValues.LHS != nil || matching.FillValues.RHS != nil {
+ 			return nil, nil, false
+ 		}
+-		signature = vectorMatchKey(matching, make([]byte, 0, 1024), true)
++		signature = vectorMatchKeyBytes(matching, make([]byte, 0, 1024), true)
+ 		rightBySignature = make(map[string]int, len(right))
+ 		for i, series := range right {
+ 			key := signature(series.Metric)
+-			if _, duplicate := rightBySignature[key]; duplicate {
++			if _, duplicate := rightBySignature[string(key)]; duplicate {
+ 				return nil, nil, false
+ 			}
+-			rightBySignature[key] = i
++			rightBySignature[string(key)] = i
+ 		}
+ 	}
+ 
+@@ -337,7 +337,7 @@
+ 			cached = cachedResultMetric{metric: metric, hash: metric.Hash()}
+ 		} else {
+ 			key := signature(series.Metric)
+-			j, found := rightBySignature[key]
++			j, found := rightBySignature[string(key)]
+ 			if !found {
+ 				slot.rightOrdinal = -1
+ 				continue
+@@ -346,7 +346,7 @@
+ 			if matching.Card == parser.CardOneToOne {
+ 				// A second left series for the same right series needs
+ 				// the step-level duplicate diagnostics.
+-				rightBySignature[key] = -1
++				rightBySignature[string(key)] = -1
+ 				if j < 0 {
+ 					return nil, nil, false
+ 				}

@@ -53,3 +53,12 @@ patch when the selected upstream version supplies the behavior and the same
 route differentials pass. The query API uses the patches through normal parsing, query evaluation and
 remote read. The grid and window hints are advisory. A reader may still return
 the full interval.
+| `prometheus-ordered-float-counters.patch` | Read proven ordered float counters with a forward cursor and keep extrapolation in float form. | Compare reset windows, stale markers, and wide gaps with ordinary iteration. |
+| `prometheus-join-key-demand.patch` | Let the strict querier plan a supported join or aggregate before selector reads. | Compare the local and negotiated paths with the same query limits. |
+| `prometheus-reuse-subquery-floats.patch` | Reuse owned float buffers after their last read and bound simultaneous range-sum grids. | Compare sparse and dense inputs and interleaved groups. |
+| `prometheus-pair-range-binary.patch` | Merge matching float ranges by series pair on bounded grids while retaining per-step sample counts. | Compare sparse and dense joins with serial evaluation and check duplicate errors. |
+| `prometheus-aggregate-occupied-steps.patch` | Accumulate in input order and emit only occupied steps. | Compare empty, sparse, and dense count and sum groups. |
+| `prometheus-count-window-appends.patch` | Count newly appended samples on advancing windows. | Compare per-step and total samples read. |
+| `prometheus-range-join-key-lookup.patch` | Probe join maps with a reusable byte buffer and retain owned keys for new entries. | Compare join order, labels, and conflict errors. |
+| `prometheus-aggregate-pushdown-result.patch` | Evaluate acknowledged grouped series on the original grid and use their backend order. | Compare fallback and acknowledged responses including stale steps. |
+| `prometheus-reuse-counter-windows.patch` | Reuse a counter window while both sample boundaries stay unchanged. | Compare floating-point results and sample counts across advancing windows. |
