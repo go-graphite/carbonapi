@@ -14,19 +14,20 @@ import (
 // QueryLimits sets ceilings for Prometheus requests. Zero uses the existing
 // engine defaults for timeout and samples and disables the other ceilings.
 type QueryLimits struct {
-	MaxExpressionBytes int           `mapstructure:"max_query_expression_size_bytes"`
-	Timeout            time.Duration `mapstructure:"query_timeout"`
-	MaxSamples         int           `mapstructure:"max_samples_per_query"`
-	MaxFetchedSeries   int           `mapstructure:"max_fetched_series_per_query"`
-	MaxPoints          int           `mapstructure:"max_points_per_query"`
-	MaxLength          time.Duration `mapstructure:"max_query_length"`
-	MaxTotalLength     time.Duration `mapstructure:"max_total_query_length"`
-	MaxPartialLength   time.Duration `mapstructure:"max_partial_query_length"`
+	MaxExpressionBytes                    int           `mapstructure:"max_query_expression_size_bytes"`
+	Timeout                               time.Duration `mapstructure:"query_timeout"`
+	MaxSamples                            int           `mapstructure:"max_samples_per_query"`
+	MaxEstimatedMemoryConsumptionPerQuery int64         `mapstructure:"max_estimated_memory_consumption_per_query"`
+	MaxFetchedSeries                      int           `mapstructure:"max_fetched_series_per_query"`
+	MaxPoints                             int           `mapstructure:"max_points_per_query"`
+	MaxLength                             time.Duration `mapstructure:"max_query_length"`
+	MaxTotalLength                        time.Duration `mapstructure:"max_total_query_length"`
+	MaxPartialLength                      time.Duration `mapstructure:"max_partial_query_length"`
 }
 
 func (l QueryLimits) Validate() error {
 	if l.MaxExpressionBytes < 0 || l.Timeout < 0 || l.MaxSamples < 0 || l.MaxFetchedSeries < 0 || l.MaxPoints < 0 ||
-		l.MaxLength < 0 || l.MaxTotalLength < 0 || l.MaxPartialLength < 0 {
+		l.MaxLength < 0 || l.MaxTotalLength < 0 || l.MaxPartialLength < 0 || l.MaxEstimatedMemoryConsumptionPerQuery < 0 {
 		return errors.New("Prometheus query limits must be non-negative")
 	}
 	return nil
@@ -139,7 +140,11 @@ func (a *API) queryOptions(w http.ResponseWriter, r *http.Request, frontend bool
 		return nil, nil, nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	return ctx, cancel, promql.NewPrometheusQueryOpts(false, lookback)
+	var opts promql.QueryOpts = promql.NewPrometheusQueryOpts(false, lookback)
+	if a.limits.MaxEstimatedMemoryConsumptionPerQuery > 0 {
+		opts = promql.WithEstimatedMemoryLimit(opts, uint64(a.limits.MaxEstimatedMemoryConsumptionPerQuery))
+	}
+	return ctx, cancel, opts
 }
 
 func (a *API) writeEvaluationError(w http.ResponseWriter, err error, frontend bool) {
@@ -147,6 +152,7 @@ func (a *API) writeEvaluationError(w http.ResponseWriter, err error, frontend bo
 	var limit *queryLimitError
 	var timeout promql.ErrQueryTimeout
 	var samples promql.ErrTooManySamples
+	var memory promql.ErrEstimatedMemoryLimit
 	var fetched fetchedSeriesLimitError
 	var storeStatus *selectHTTPError
 	switch {
@@ -165,9 +171,18 @@ func (a *API) writeEvaluationError(w http.ResponseWriter, err error, frontend bo
 		writeError(w, http.StatusServiceUnavailable, "timeout", errors.New("query timed out (query_timeout)"))
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout):
 		writeError(w, http.StatusServiceUnavailable, "timeout", promql.ErrQueryTimeout("query execution"))
+	case errors.As(err, &memory):
+		writeQueryError(w, estimatedMemoryLimitError(memory.Limit))
 	case frontend && errors.As(err, &samples):
 		writeQueryError(w, exceededQueryLimit("max_samples_per_query", "max-samples-per-query", a.limits.MaxSamples))
 	default:
 		writeQueryError(w, err)
 	}
+}
+
+func estimatedMemoryLimitError(limit uint64) error {
+	return fmt.Errorf("the query exceeded the maximum allowed estimated amount of memory consumed by a single query (limit: %d bytes)"+
+		" (err-mimir-max-estimated-memory-consumption-per-query). Consider reducing the time range and/or number of series selected by the query."+
+		" One way to reduce the number of selected series is to add more label matchers to the query."+
+		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-estimated-memory-consumption-per-query, or contact your service administrator.", limit)
 }

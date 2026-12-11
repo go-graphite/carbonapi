@@ -190,8 +190,9 @@ type QueryOpts interface {
 
 // query implements the Query interface.
 type query struct {
-	rangeShards         int
-	strictCompatibility bool
+	rangeShards          int
+	strictCompatibility  bool
+	estimatedMemoryLimit uint64
 
 	// Underlying data provider.
 	queryable storage.Queryable
@@ -640,12 +641,13 @@ func (ng *Engine) newQuery(q storage.Queryable, qs string, opts QueryOpts, start
 		LookbackDelta: lookbackDelta,
 	}
 	qry := &query{
-		q:           qs,
-		stmt:        es,
-		ng:          ng,
-		stats:       stats.NewQueryTimers(),
-		sampleStats: stats.NewQuerySamples(ng.enablePerStepStats && opts.EnablePerStepStats()),
-		queryable:   q,
+		q:                    qs,
+		stmt:                 es,
+		ng:                   ng,
+		stats:                stats.NewQueryTimers(),
+		sampleStats:          stats.NewQuerySamples(ng.enablePerStepStats && opts.EnablePerStepStats()),
+		queryable:            q,
+		estimatedMemoryLimit: estimatedMemoryLimit(opts),
 	}
 	return &es.Expr, qry
 }
@@ -840,6 +842,10 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 	// w.r.t. the start time since only 1 evaluation will be done on them.
 	setOffsetForAtModifier(timeMilliseconds(s.Start), s.Expr)
 	evalSpanTimer, ctxInnerEval := query.stats.GetSpanTimer(ctx, stats.InnerEvalTime, ng.metrics.queryInnerEval, ng.metrics.queryInnerEvalHistogram)
+	var memory *estimatedMemory
+	if query.strictCompatibility {
+		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
+	}
 	// Instant evaluation. This is executed as a range evaluation with one step.
 	if s.Start.Equal(s.End) && s.Interval == 0 {
 		start := timeMilliseconds(s.Start)
@@ -848,6 +854,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 			endTimestamp:             start,
 			interval:                 1,
 			maxSamples:               ng.maxSamplesPerQuery,
+			memory:                   memory,
 			logger:                   ng.logger,
 			lookbackDelta:            s.LookbackDelta,
 			samplesStats:             query.sampleStats,
@@ -923,6 +930,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		endTimestamp:             timeMilliseconds(s.End),
 		interval:                 durationMilliseconds(s.Interval),
 		maxSamples:               ng.maxSamplesPerQuery,
+		memory:                   memory,
 		logger:                   ng.logger,
 		lookbackDelta:            s.LookbackDelta,
 		samplesStats:             query.sampleStats,
@@ -1417,6 +1425,7 @@ type evaluator struct {
 	querier                  storage.Querier
 	strictCompatibility      bool
 	mqeMetadata              *mqeMetadataState
+	memory                   *estimatedMemory
 }
 
 type mqeMetadataState struct {
@@ -1463,7 +1472,13 @@ func (ev *evaluator) recover(expr parser.Expr, ws *annotations.Annotations, errp
 func (ev *evaluator) Eval(ctx context.Context, expr parser.Expr) (v parser.Value, ws annotations.Annotations, err error) {
 	defer ev.recover(expr, &ws, &err)
 
+	if m := ev.memory; m != nil && m.literalBinary != nil {
+		m.slice(ev.numSteps(), memoryFloatPoint)
+	}
 	v, ws = ev.eval(ctx, expr)
+	if m := ev.memory; m != nil && !m.modeled() && m.instant && expr.Type() == parser.ValueTypeVector {
+		m.slice(len(v.(Matrix)), memoryVectorSample)
+	}
 	if ev.enableDelayedNameRemoval {
 		v = ev.cleanupMetricLabels(v)
 	}
@@ -2123,7 +2138,7 @@ func (ev *evaluator) smoothSeries(series []storage.Series, offset time.Duration,
 			matrixStart := dataTS - lb
 			matrixEnd := dataTS + lb
 
-			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil, nil)
+			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil, nil, nil)
 			if len(floats) == 0 && len(hists) == 0 {
 				continue
 			}
@@ -2210,14 +2225,15 @@ func (ev *evaluator) smoothSeries(series []storage.Series, offset time.Duration,
 // For every storage.Series iterator in series, the method iterates in ev.interval sized steps from ev.startTimestamp until and including ev.endTimestamp,
 // collecting every corresponding sample (obtained via ev.vectorSelectorSingle) into a Series.
 // All of the generated Series are collected into a Matrix, that gets returned.
-func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, offset time.Duration, recordOrigT bool) Matrix {
+func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, offset time.Duration, recordOrigT bool, memory *memorySeries) Matrix {
 	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
 
 	mat := make(Matrix, 0, len(series))
 	var prevSS *Series
 	it := storage.NewMemoizedEmptyIterator(durationMilliseconds(ev.lookbackDelta))
 	var chkIter chunkenc.Iterator
-	for _, s := range series {
+	for i, s := range series {
+		var estimated memorySeriesPoints
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
 		}
@@ -2243,6 +2259,9 @@ func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, of
 					ev.error(ErrTooManySamples(env))
 				}
 				if ss.Floats == nil {
+					if memory != nil {
+						estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
+					}
 					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
 				}
 				if recordOrigT {
@@ -2266,12 +2285,18 @@ func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, of
 					ev.error(ErrTooManySamples(env))
 				}
 				if ss.Histograms == nil {
+					if memory != nil {
+						estimated.histograms = memory.slice(numSteps-step, memoryHistogramPoint)
+					}
 					ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
 				}
 				ss.Histograms = append(ss.Histograms, point)
 			}
 		}
 
+		if memory != nil {
+			memory.finish(i, ss, ev, estimated)
+		}
 		if len(ss.Floats)+len(ss.Histograms) > 0 {
 			mat = append(mat, ss)
 			prevSS = &mat[len(mat)-1]
@@ -2326,6 +2351,9 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 	// attribute each subquery iteration to a parent step and drop iterations
 	// that fall in gaps between parent windows. The arrays don't escape this
 	// call.
+	if ev.memory != nil && subqStart <= subqEnd {
+		ev.memory.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
+	}
 	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
 	newEv := &evaluator{
 		startTimestamp:           subqStart,
@@ -2345,6 +2373,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 		disableRangeFastPaths:    ev.disableRangeFastPaths,
 		inSubquery:               true,
 		mqeMetadata:              ev.mqeMetadata,
+		memory:                   ev.memory,
 	}
 
 	if subqStart != ev.startTimestamp {
@@ -2430,6 +2459,19 @@ func (ev *evaluator) evalSubquery(ctx context.Context, subq *parser.SubqueryExpr
 
 // eval evaluates the given expression as the given AST expression node requires.
 func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+	m := ev.memory
+	if m == nil || m.modeled() {
+		return ev.evalExpression(ctx, expr)
+	}
+	base := m.used
+	value, warnings := ev.evalExpression(ctx, expr)
+	if mat, ok := value.(Matrix); ok {
+		m.matrixResult(ev, expr, mat, base)
+	}
+	return value, warnings
+}
+
+func (ev *evaluator) evalExpression(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
 	if !ev.strictCompatibility {
 		return ev.evalNode(ctx, expr)
 	}
@@ -2625,7 +2667,10 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		fp, ws := newFParams(ctx, ev, e.Param)
 		warnings.Merge(ws)
 		// Now fetch the data to be aggregated.
-		sum := ev.planRangeSum(e)
+		var sum *rangeSum
+		if ev.memory == nil {
+			sum = ev.planRangeSum(e)
+		}
 		ev.rangeSum = sum
 		val, ws := ev.eval(ctx, e.Expr)
 		ev.rangeSum = nil
@@ -2757,8 +2802,13 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
 		}
 		sum := ev.prepareRangeSum(ctx, e, selVS.Series, numSteps)
-		reuseOutput := ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
+		reuseOutput := ev.memory == nil && ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
 		var outputFloats []FPoint
+		var memory *memorySeries
+		if ev.memory != nil && !matrixFromSubquery && len(e.Args) == 1 && e.Func.Name != "absent_over_time" && meterRangeSelector(sel) {
+			memory = ev.startMemorySeries(selVS.Series, nil, sel, e)
+		}
+		window := newMemoryWindow(memory)
 		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
 		offset := durationMilliseconds(selVS.Offset)
 		selRange := durationMilliseconds(sel.Range)
@@ -2819,6 +2869,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		dropName := (e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time")
 		vectorVals := make([]Vector, len(e.Args)-1)
 		for i, s := range selVS.Series {
+			var estimated memorySeriesPoints
 			if err := contextDone(ctx, "expression evaluation"); err != nil {
 				ev.error(err)
 			}
@@ -2888,7 +2939,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 						mint -= durationMilliseconds(ev.lookbackDelta)
 						maxt += durationMilliseconds(ev.lookbackDelta)
 					}
-					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow)
+					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
 				}
 				if len(floats)+len(histograms) == 0 {
 					continue
@@ -2939,12 +2990,18 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 							outputFloats = append(outputFloats, FPoint{F: outVec[0].F, T: ts})
 						default:
 							if ss.Floats == nil {
+								if memory != nil {
+									estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
+								}
 								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
 							}
 							ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
 						}
 					} else {
 						if ss.Histograms == nil {
+							if memory != nil {
+								estimated.histograms = memory.slice(numSteps-step, memoryHistogramPoint)
+							}
 							ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
 						}
 						ss.Histograms = append(ss.Histograms, HPoint{H: outVec[0].H, T: ts})
@@ -2952,6 +3009,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 				}
 				// Only buffer stepRange milliseconds from the second step on.
 				it.ReduceDelta(stepRange)
+			}
+			if memory != nil {
+				memory.finish(i, ss, ev, estimated)
 			}
 			histSamples := totalHPointSize(ss.Histograms)
 
@@ -2995,6 +3055,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		ev.currentSamples -= len(floats) + totalHPointSize(histograms)
 		putFPointSlice(floats, ev.strictCompatibility)
 		putMatrixSelectorHPointSlice(histograms)
+		if window != nil {
+			window.close()
+		}
 
 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
 		// contains multiple series. The following code will create a new series
@@ -3151,7 +3214,8 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			ws.Merge(smoothAnnos)
 			return mat, ws
 		}
-		mat := ev.evalSeries(ctx, e.Series, e.Offset, false)
+		memory := ev.startMemorySeries(e.Series, e, nil, nil)
+		mat := ev.evalSeries(ctx, e.Series, e.Offset, false, memory)
 		return mat, ws
 
 	case *parser.MatrixSelector:
@@ -3188,6 +3252,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			strictCompatibility:      ev.strictCompatibility,
 			disableRangeFastPaths:    ev.disableRangeFastPaths,
 			mqeMetadata:              ev.mqeMetadata,
+			memory:                   ev.memory,
 		}
 		res, ws := newEv.eval(ctx, e.Expr)
 		ev.currentSamples = newEv.currentSamples
@@ -3482,6 +3547,8 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 
 	var chkIter chunkenc.Iterator
 	series := vs.Series
+	memory := ev.startMemorySeries(series, nil, node, nil)
+	window := newMemoryWindow(memory)
 	for i, s := range series {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
@@ -3492,7 +3559,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 			Metric: series[i].Labels(),
 		}
 
-		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil, nil)
+		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil, nil, window)
 		switch {
 		case vs.Anchored:
 			if ss.Histograms != nil {
@@ -3505,6 +3572,10 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 			}
 			ss.Floats = extendFloats(ss.Floats, matrixMint, matrixMaxt, true)
 		}
+		if memory != nil {
+			memory.slice(len(ss.Floats), memoryFloatPoint)
+			memory.slice(len(ss.Histograms), memoryHistogramPoint)
+		}
 		totalSize := int64(len(ss.Floats)) + int64(totalHPointSize(ss.Histograms))
 		ev.samplesStats.IncrementSamplesAtTimestamp(ev.startTimestamp, totalSize)
 		ev.samplesStats.IncrementSamplesReadAtTimestamp(ev.startTimestamp, totalSize)
@@ -3515,6 +3586,9 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 			putFPointSlice(ss.Floats, ev.strictCompatibility)
 			putHPointSlice(ss.Histograms)
 		}
+	}
+	if window != nil {
+		window.close()
 	}
 	return matrix, ws
 }
@@ -3548,7 +3622,7 @@ func (w *floatRangeWindow) observe(points []FPoint, f float64) {
 // values returned by a previous call.
 func (ev *evaluator) matrixIterSlice(
 	it *storage.BufferedSeriesIterator, mint, maxt int64,
-	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, floatWindow *floatRangeWindow,
+	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, floatWindow *floatRangeWindow, window *memoryWindow,
 ) ([]FPoint, []HPoint, *StartTimestamps) {
 	mintFloats, mintHistograms := mint, mint
 
@@ -3652,6 +3726,9 @@ loop:
 			t := buf.AtT()
 			// Values in the buffer are guaranteed to be smaller than maxt.
 			if t > mintHistograms {
+				if window != nil {
+					window.grow(len(histograms)+1, true)
+				}
 				if histograms == nil {
 					histograms = getMatrixSelectorHPoints()
 				}
@@ -3686,6 +3763,9 @@ loop:
 				if ev.currentSamples > ev.maxSamples {
 					ev.error(ErrTooManySamples(env))
 				}
+				if window != nil {
+					window.grow(len(floats)+1, false)
+				}
 				if floats == nil {
 					floats = ev.getFPointSlice(16)
 				}
@@ -3701,6 +3781,9 @@ loop:
 	// The sought sample might also be in the range.
 	switch soughtValueType {
 	case chunkenc.ValFloatHistogram, chunkenc.ValHistogram:
+		if window != nil {
+			window.grow(len(histograms)+1, true)
+		}
 		if it.AtT() != maxt {
 			break
 		}
@@ -3733,6 +3816,9 @@ loop:
 		}
 	case chunkenc.ValFloat:
 		t, f := it.At()
+		if window != nil && !value.IsStaleNaN(f) {
+			window.grow(len(floats)+1, false)
+		}
 		if t == maxt && !value.IsStaleNaN(f) {
 			ev.currentSamples++
 			if ev.currentSamples > ev.maxSamples {

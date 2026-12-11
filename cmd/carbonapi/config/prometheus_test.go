@@ -98,6 +98,7 @@ func TestPrometheusStrictEngineConfig(t *testing.T) {
 	data := []byte(`prometheus:
   enabled: true
   engine: strict
+  max_estimated_memory_consumption_per_query: 134217728
   backends: ['https://store.example.org']
   allowed_tenants: ['demo']
 `)
@@ -105,7 +106,8 @@ func TestPrometheusStrictEngineConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	SetUpViper(zap.NewNop(), &path, true, "CARBONAPI_TEST")
-	if !Config.Prometheus.Enabled || Config.Prometheus.Frontend.Engine != "strict" {
+	if !Config.Prometheus.Enabled || Config.Prometheus.Frontend.Engine != "strict" ||
+		Config.Prometheus.QueryLimits.MaxEstimatedMemoryConsumptionPerQuery != 134217728 {
 		t.Fatalf("unexpected Prometheus config %+v", Config.Prometheus)
 	}
 	if err := Config.Prometheus.Validate(); err != nil {
