@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/prometheus/prometheus/prompb"
 
@@ -36,6 +37,7 @@ type Series struct {
 	Samples      []Sample
 	XORChunks    []byte
 	ChunkSamples int
+	RangeOrder   []uint32
 }
 
 func appendBytes(b []byte, n protowire.Number, p []byte) []byte {
@@ -96,13 +98,30 @@ func ReadChunkSelectResponse(src io.Reader, visit func(Series) error) error {
 	return readResponse(src, visit, nil, true)
 }
 
+// ReadRangeSelectResponse accepts run lengths and mixed packed and XOR rows
+// after the backend has acknowledged a range offer.
+func ReadRangeSelectResponse(src io.Reader, visit func(Series) error) error {
+	in := rangeResponseReaders.Get().(*bufio.Reader)
+	in.Reset(src)
+	defer func() {
+		in.Reset(nil)
+		rangeResponseReaders.Put(in)
+	}()
+	return readFrames(in, visit, nil, true, true)
+}
+
+var rangeResponseReaders = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
+
 // ReadLabelResponse reads one value per frame from a label discovery response.
 func ReadLabelResponse(src io.Reader, visit func(string) error) error {
 	return readResponse(src, nil, visit, false)
 }
 
 func readResponse(src io.Reader, series func(Series) error, value func(string) error, allowXOR bool) error {
-	in := bufio.NewReader(src)
+	return readFrames(bufio.NewReader(src), series, value, allowXOR, false)
+}
+
+func readFrames(in *bufio.Reader, series func(Series) error, value func(string) error, allowXOR, pushedRange bool) error {
 	tag, err := binary.ReadUvarint(in)
 	if err != nil {
 		return err
@@ -172,7 +191,7 @@ func readResponse(src io.Reader, series func(Series) error, value func(string) e
 			}
 			continue
 		}
-		s, err := decodeSeries(b, v)
+		s, err := decodeSeries(b, v, pushedRange)
 		if err != nil {
 			return err
 		}
@@ -182,7 +201,7 @@ func readResponse(src io.Reader, series func(Series) error, value func(string) e
 	}
 }
 
-func decodeSeries(b []byte, v uint64) (Series, error) {
+func decodeSeries(b []byte, v uint64, pushedRange bool) (Series, error) {
 	var s Series
 	var deltas, values []byte
 	var histograms []Sample
@@ -233,6 +252,18 @@ func decodeSeries(b []byte, v uint64) (Series, error) {
 				return errors.New("invalid select XOR chunk block")
 			}
 			s.XORChunks = f.bytes
+		case 8:
+			if !pushedRange || len(f.bytes) == 0 || s.RangeOrder != nil {
+				return errors.New("invalid select range order block")
+			}
+			for data := f.bytes; len(data) > 0; {
+				n, size := protowire.ConsumeVarint(data)
+				if size <= 0 || n == 0 || n > math.MaxUint32 {
+					return errors.New("invalid select range order entry")
+				}
+				s.RangeOrder = append(s.RangeOrder, uint32(n))
+				data = data[size:]
+			}
 		default:
 			return errors.New("unsupported select series field")
 		}
@@ -241,7 +272,7 @@ func decodeSeries(b []byte, v uint64) (Series, error) {
 	if err != nil {
 		return s, err
 	}
-	if v == xorVersion {
+	if v == xorVersion && (s.XORChunks != nil || !pushedRange) {
 		if len(s.Samples) > 0 || deltas != nil || values != nil {
 			return s, errors.New("mixed select sample encodings")
 		}

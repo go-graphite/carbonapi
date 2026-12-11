@@ -258,7 +258,7 @@ func (q *query) Close() {
 
 // Exec implements the Query interface.
 func (q *query) Exec(ctx context.Context) *Result {
-	if span := trace.SpanFromContext(ctx); span != nil {
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
 		span.SetAttributes(attribute.String(queryTag, q.stmt.String()))
 	}
 
@@ -1382,7 +1382,9 @@ func checkAndExpandSeriesSet(ctx context.Context, expr parser.Expr) (annotations
 			return nil, nil
 		}
 		span := trace.SpanFromContext(ctx)
-		span.AddEvent("expand start", trace.WithAttributes(attribute.String("selector", e.String())))
+		if span.IsRecording() {
+			span.AddEvent("expand start", trace.WithAttributes(attribute.String("selector", e.String())))
+		}
 		series, ws, err := expandSeriesSet(ctx, e.UnexpandedSeriesSet)
 		if e.SkipHistogramBuckets {
 			for i := range series {
@@ -1390,7 +1392,9 @@ func checkAndExpandSeriesSet(ctx context.Context, expr parser.Expr) (annotations
 			}
 		}
 		e.Series = series
-		span.AddEvent("expand end", trace.WithAttributes(attribute.Int("num_series", len(series))))
+		if span.IsRecording() {
+			span.AddEvent("expand end", trace.WithAttributes(attribute.Int("num_series", len(series))))
+		}
 		return ws, err
 	}
 	return nil, nil
@@ -2014,15 +2018,6 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 		}
 		return nil, nil
 	}
-	// Keep a copy of the original point slice so that it can be returned to the pool.
-	origMatrix := slices.Clone(inputMatrix)
-	defer func() {
-		for _, s := range origMatrix {
-			putFPointSlice(s.Floats, ev.strictCompatibility)
-			putHPointSlice(s.Histograms)
-		}
-	}()
-
 	var annos annotations.Annotations
 
 	enh := &EvalNodeHelper{enableDelayedNameRemoval: ev.enableDelayedNameRemoval, strictCompatibility: ev.strictCompatibility}
@@ -2057,6 +2052,25 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 	for i := range seriesToResult {
 		seriesToResult[i] = groupCount - 1 - seriesToResult[i]
 	}
+	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
+		dst := 0
+		for _, series := range result {
+			if len(series.Floats) > 0 {
+				result[dst] = series
+				dst++
+			}
+		}
+		return result[:dst], annos
+	}
+	// Keep a copy of the original point slice so that it can be returned to the pool.
+	origMatrix := slices.Clone(inputMatrix)
+	defer func() {
+		for _, s := range origMatrix {
+			putFPointSlice(s.Floats, ev.strictCompatibility)
+			putHPointSlice(s.Histograms)
+		}
+	}()
+
 	if ev.strictCompatibility && ev.inSubquery && ev.memory == nil && !ev.disableRangeFastPaths && aggExpr.Op == parser.SUM {
 		// The output has at most one point per step. A dense float input
 		// always advances before the output overwrites a point. A sparse
@@ -2080,16 +2094,6 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 				result[i].Floats, s.Floats = s.Floats[:0], nil
 			}
 		}
-	}
-	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
-		dst := 0
-		for _, series := range result {
-			if len(series.Floats) > 0 {
-				result[dst] = series
-				dst++
-			}
-		}
-		return result[:dst], annos
 	}
 	groups := make([]groupedAggregation, groupCount)
 
@@ -2776,12 +2780,17 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 	// Create a new span to help investigate inner evaluation performances.
 	ctx, span := otel.Tracer("").Start(ctx, stats.InnerEvalTime.SpanOperation()+" eval "+reflect.TypeOf(expr).String())
 	defer span.End()
-	if ss, ok := expr.(interface{ ShortString() string }); ok {
-		span.SetAttributes(attribute.String("operation", ss.ShortString()))
+	if span.IsRecording() {
+		if ss, ok := expr.(interface{ ShortString() string }); ok {
+			span.SetAttributes(attribute.String("operation", ss.ShortString()))
+		}
 	}
 
 	switch e := expr.(type) {
 	case *parser.AggregateExpr:
+		if mat, ws, ok := ev.evalPushedRange(ctx, e.Expr, true); ok {
+			return mat, ws
+		}
 		if vs, ok := e.Expr.(*parser.VectorSelector); ok {
 			if pushed, ok := vs.UnexpandedSeriesSet.(interface{ AggregatePushedDown() bool }); ok {
 				ws, err := checkAndExpandSeriesSet(ctx, vs)
@@ -2840,6 +2849,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		return result, warnings
 
 	case *parser.Call:
+		if mat, ws, ok := ev.evalPushedRange(ctx, e, false); ok {
+			return mat, ws
+		}
 		if ev.strictCompatibility && ev.mqeMetadata == nil && ev.startTimestamp == ev.endTimestamp && (e.Func.Name == "sort" || e.Func.Name == "sort_desc") {
 			return ev.evalWithMetadata(ctx, expr)
 		}
@@ -2958,7 +2970,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			ev.releaseSubquerySelect(selVS)
 		}
 		sum := ev.prepareRangeSum(ctx, e, series, numSteps)
-		reuseOutput := ev.memory == nil && ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
+		// Share a scratch row across series so sparse range results retain only emitted points.
+		reuseOutput := ev.strictCompatibility && ev.memory == nil && ev.memoryPlan == nil &&
+			!ev.disableRangeFastPaths && numSteps > 1 && (ev.inSubquery || len(series) > 1)
 		var outputFloats []FPoint
 		var memory *memorySeries
 		if ev.memory != nil && !matrixFromSubquery && len(e.Args) == 1 && e.Func.Name != "absent_over_time" && meterRangeSelector(sel) {
@@ -5183,7 +5197,11 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 				}
 				aggr.histogramValue.Compact(0)
 			default:
-				aggr.floatValue += aggr.floatKahanC
+				if ev.strictCompatibility {
+					aggr.floatValue = finishFloatSum(aggr.floatValue, aggr.floatKahanC)
+				} else {
+					aggr.floatValue += aggr.floatKahanC
+				}
 			}
 
 		default:
@@ -5203,6 +5221,16 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 	}
 
 	return annos
+}
+
+// finishFloatSum gives grouped SUM a stable ordinary NaN when the two
+// addends carry different NaN signs or payloads.
+func finishFloatSum(sum, correction float64) float64 {
+	result := sum + correction
+	if math.IsNaN(result) {
+		return math.NaN()
+	}
+	return result
 }
 
 // aggregationK evaluates topk, bottomk, limitk, or limit_ratio at one timestep on inputMatrix.
@@ -6430,6 +6458,11 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
 	case *parser.AggregateExpr:
 		if e.Op == parser.COUNT_VALUES || (e.Op == parser.TOPK || e.Op == parser.BOTTOMK) && ev.startTimestamp == ev.endTimestamp {
 			return actual()
+		}
+		if vs, plan := rangePushdownSelector(e.Expr); plan != nil {
+			if _, grouped, pushed, _ := plan.RangePushdown(); grouped && pushed {
+				return ev.mqeExprMetadata(vs)
+			}
 		}
 		inner, known := ev.mqeExprMetadata(e.Expr)
 		if vs, ok := e.Expr.(*parser.VectorSelector); ok {

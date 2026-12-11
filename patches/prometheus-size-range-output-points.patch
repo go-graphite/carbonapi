@@ -1,0 +1,13 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2970,7 +2970,9 @@
+ 			ev.releaseSubquerySelect(selVS)
+ 		}
+ 		sum := ev.prepareRangeSum(ctx, e, series, numSteps)
+-		reuseOutput := ev.memory == nil && ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
++		// Share a scratch row across series so sparse range results retain only emitted points.
++		reuseOutput := ev.strictCompatibility && ev.memory == nil && ev.memoryPlan == nil &&
++			!ev.disableRangeFastPaths && numSteps > 1 && (ev.inSubquery || len(series) > 1)
+ 		var outputFloats []FPoint
+ 		var memory *memorySeries
+ 		if ev.memory != nil && !matrixFromSubquery && len(e.Args) == 1 && e.Func.Name != "absent_over_time" && meterRangeSelector(sel) {

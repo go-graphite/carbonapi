@@ -56,7 +56,7 @@ func selectBackends(urls []string, groups []types.BackendServer) ([]backend, err
 }
 
 func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, visit func(promwire.Series) error) error {
-	return b.readSelect(ctx, selectPath, req, selectDecoder(req, visit))
+	return b.readSelectWithCapabilities(ctx, selectPath, req, selectDecoder(req, visit), selectRangeCapabilities, 0, nil)
 }
 
 func selectDecoder(req promwire.SelectRequest, visit func(promwire.Series) error) func(io.Reader) error {
@@ -75,6 +75,11 @@ type selectCapabilities uint32
 const (
 	selectAlignedBounds selectCapabilities = 1 << iota
 	selectSourceSeries
+	selectRangePushdown
+	selectRangeGroups
+
+	selectRangeCapabilities = selectRangePushdown | selectRangeGroups
+	selectAllCapabilities   = selectAlignedBounds | selectSourceSeries | selectRangeCapabilities
 )
 
 var errSelectCapabilityDeclined = errors.New("select backend did not confirm the requested capabilities")
@@ -88,20 +93,42 @@ func advertisedSelectCapabilities(header http.Header) selectCapabilities {
 				caps |= selectAlignedBounds
 			case "source-series":
 				caps |= selectSourceSeries
+			case "range-pushdown":
+				caps |= selectRangePushdown
+			case "range-groups":
+				caps |= selectRangeGroups
 			}
 		}
 	}
 	return caps
 }
 
+func (b backend) selectCapabilities() selectCapabilities {
+	if b.capabilities == nil {
+		return 0
+	}
+	return selectCapabilities(b.capabilities.Load())
+}
+
+func (b backend) learnSelectCapabilities(advertised, mask selectCapabilities) {
+	if mask == selectAllCapabilities {
+		b.capabilities.Store(uint32(advertised))
+		return
+	}
+	for old := b.capabilities.Load(); ; old = b.capabilities.Load() {
+		next := old&^uint32(mask) | uint32(advertised&mask)
+		if old == next || b.capabilities.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
 // Learn capabilities from ordinary select responses. A rolling downgrade or a
 // mixed upstream can decline the enhanced request before any series is consumed.
 func (b backend) applySelectCapabilities(legacy promwire.SelectRequest, alignedStart int64) (promwire.SelectRequest, selectCapabilities) {
 	req := legacy
-	var caps, required selectCapabilities
-	if b.capabilities != nil {
-		caps = selectCapabilities(b.capabilities.Load())
-	}
+	caps := b.selectCapabilities()
+	var required selectCapabilities
 	if caps&selectAlignedBounds != 0 && alignedStart > legacy.Start {
 		req.Start = alignedStart
 		required |= selectAlignedBounds
@@ -113,14 +140,19 @@ func (b backend) applySelectCapabilities(legacy promwire.SelectRequest, alignedS
 	return req, required
 }
 
-func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectRequest, alignedStart int64, visit func(promwire.Series, bool) error) error {
-	req, required := b.applySelectCapabilities(legacy, alignedStart)
+func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectRequest, alignedStart int64, declinedRange selectCapabilities, visit func(promwire.Series, bool) error) error {
 	read := func(req promwire.SelectRequest, required selectCapabilities) error {
 		decode := selectDecoder(req, func(series promwire.Series) error {
 			return visit(series, required&selectSourceSeries != 0)
 		})
-		return b.readSelectWithCapabilities(ctx, selectPath, req, decode, true, required, nil)
+		return b.readSelectWithCapabilities(ctx, selectPath, req, decode, selectAllCapabilities&^declinedRange, required, nil)
 	}
+	if declinedRange != 0 {
+		// Use raw bounds and leave the failed range mode disabled even if
+		// the fallback response still advertises it.
+		return read(legacy, 0)
+	}
+	req, required := b.applySelectCapabilities(legacy, alignedStart)
 	if err := read(req, required); !errors.Is(err, errSelectCapabilityDeclined) {
 		return err
 	}
@@ -138,10 +170,10 @@ func (e *selectHTTPError) Error() string {
 }
 
 func (b backend) readSelect(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error) error {
-	return b.readSelectWithCapabilities(ctx, path, req, read, false, 0, nil)
+	return b.readSelectWithCapabilities(ctx, path, req, read, 0, 0, nil)
 }
 
-func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn bool, required selectCapabilities, inspect func(http.Header) error) error {
+func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn, required selectCapabilities, inspect func(http.Header) error) error {
 	body := promwire.EncodeSelectRequest(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url+"/prom/v1/"+path, bytes.NewReader(body))
 	if err != nil {
@@ -155,7 +187,9 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	if req.AcceptXOR {
 		r.Header.Set("X-Prom-Select-Chunks", "xor")
 	}
-	if req.Aggregate.Op != promwire.AggregateNone {
+	if req.Range.Function != "" {
+		r.Header.Set(selectAggregateHeader, selectRangeMode)
+	} else if req.Aggregate.Op != promwire.AggregateNone {
 		r.Header.Set(selectAggregateHeader, "2")
 	}
 	// Let the transport retry a stale reused connection before it receives a
@@ -167,10 +201,10 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	}
 	defer resp.Body.Close()
 	var advertised selectCapabilities
-	if learn && b.capabilities != nil {
+	if learn != 0 && b.capabilities != nil {
 		advertised = advertisedSelectCapabilities(resp.Header)
 		if advertised&required != required {
-			b.capabilities.Store(uint32(advertised))
+			b.learnSelectCapabilities(advertised, learn)
 			return errSelectCapabilityDeclined
 		}
 	}
@@ -192,8 +226,8 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	if err != nil || contentType != promwire.ContentType {
 		return errors.New("unexpected select response content type")
 	}
-	if learn && b.capabilities != nil {
-		b.capabilities.Store(uint32(advertised))
+	if learn != 0 && b.capabilities != nil {
+		b.learnSelectCapabilities(advertised, learn)
 	}
 	if inspect != nil {
 		if err := inspect(resp.Header); err != nil {

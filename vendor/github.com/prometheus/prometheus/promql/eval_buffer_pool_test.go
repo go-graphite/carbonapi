@@ -3,12 +3,15 @@ package promql
 import (
 	"math/bits"
 	"testing"
+	"unsafe"
 )
 
 func TestStrictLargePointPoolBound(t *testing.T) {
 	ev := evaluator{strictCompatibility: true}
+	retainedBytes := 0
 	for i, pool := range largeStrictFPointPools {
-		pointCapacity := 1 << (i + len(strictFPointPools))
+		class := i + len(strictFPointPools)
+		pointCapacity := min(maxPointsSliceSize, 1<<(class+1)-1)
 		// Isolate each size class without relying on process-wide GC.
 		for len(pool) > 0 {
 			<-pool
@@ -24,6 +27,7 @@ func TestStrictLargePointPoolBound(t *testing.T) {
 		if got := len(pool); got != retainedFPointSlices {
 			t.Fatalf("capacity %d retained %d slices, want %d", pointCapacity, got, retainedFPointSlices)
 		}
+		retainedBytes += len(pool) * pointCapacity * int(unsafe.Sizeof(FPoint{}))
 		first := ev.getFPointSlice(pointCapacity)
 		second := ev.getFPointSlice(pointCapacity)
 		if len(first) != 0 || len(second) != 0 || cap(first) < pointCapacity || cap(second) < pointCapacity {
@@ -34,6 +38,11 @@ func TestStrictLargePointPoolBound(t *testing.T) {
 		if first[0].F != 1 || second[0].F != 2 {
 			t.Fatalf("capacity %d returned overlapping leases", pointCapacity)
 		}
+	}
+	// Each size class above was saturated with slices of its maximum capacity.
+	const wantRetainedBytes = 12_980_224
+	if retainedBytes != wantRetainedBytes {
+		t.Fatalf("large strict pools retain %d bytes, want %d", retainedBytes, wantRetainedBytes)
 	}
 	oversizedCapacity := maxPointsSliceSize + 1
 	class := bits.Len(uint(maxPointsSliceSize)) - 1

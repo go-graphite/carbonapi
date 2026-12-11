@@ -167,7 +167,7 @@ func (s *rangeSum) finishSeries(ev *evaluator, i, count int) {
 	group.output.Floats = ev.getFPointSliceExact(n)
 	for step, p := range group.points {
 		if p.seen {
-			group.output.Floats = append(group.output.Floats, FPoint{T: ev.startTimestamp + int64(step)*ev.interval, F: p.value + p.correction})
+			group.output.Floats = append(group.output.Floats, FPoint{T: ev.startTimestamp + int64(step)*ev.interval, F: finishFloatSum(p.value, p.correction)})
 		}
 	}
 	clear(group.points)

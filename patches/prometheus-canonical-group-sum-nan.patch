@@ -1,0 +1,54 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -5175,7 +5175,11 @@
+ 				}
+ 				aggr.histogramValue.Compact(0)
+ 			default:
+-				aggr.floatValue += aggr.floatKahanC
++				if ev.strictCompatibility {
++					aggr.floatValue = finishFloatSum(aggr.floatValue, aggr.floatKahanC)
++				} else {
++					aggr.floatValue += aggr.floatKahanC
++				}
+ 			}
+ 
+ 		default:
+@@ -5195,6 +5199,16 @@
+ 	}
+ 
+ 	return annos
++}
++
++// finishFloatSum gives grouped SUM a stable ordinary NaN when the two
++// addends carry different NaN signs or payloads.
++func finishFloatSum(sum, correction float64) float64 {
++	result := sum + correction
++	if math.IsNaN(result) {
++		return math.NaN()
++	}
++	return result
+ }
+ 
+ // aggregationK evaluates topk, bottomk, limitk, or limit_ratio at one timestep on inputMatrix.
+--- a/vendor/github.com/prometheus/prometheus/promql/parallel.go
++++ b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+@@ -352,7 +352,7 @@
+ 			a := &values[index]
+ 			v := a.value
+ 			if op == parser.SUM {
+-				v += a.correction
++				v = finishFloatSum(v, a.correction)
+ 			}
+ 			s.Floats = append(s.Floats, FPoint{T: ev.startTimestamp + int64(index)*ev.interval, F: v})
+ 			s.DropName = a.dropName
+--- a/vendor/github.com/prometheus/prometheus/promql/range_sum.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_sum.go
+@@ -167,7 +167,7 @@
+ 	group.output.Floats = ev.getFPointSliceExact(n)
+ 	for step, p := range group.points {
+ 		if p.seen {
+-			group.output.Floats = append(group.output.Floats, FPoint{T: ev.startTimestamp + int64(step)*ev.interval, F: p.value + p.correction})
++			group.output.Floats = append(group.output.Floats, FPoint{T: ev.startTimestamp + int64(step)*ev.interval, F: finishFloatSum(p.value, p.correction)})
+ 		}
+ 	}
+ 	clear(group.points)

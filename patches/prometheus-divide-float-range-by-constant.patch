@@ -1,0 +1,122 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -16,6 +16,7 @@
+ import (
+ 	"cmp"
+ 	"context"
++	"math"
+ 	"slices"
+ 
+ 	"github.com/prometheus/prometheus/model/labels"
+@@ -221,6 +222,19 @@
+ 	counts := rangeBinarySampleCounts{start: ev.startTimestamp, interval: ev.interval, steps: numSteps}
+ 	op, pos := expr.Op, expr.PositionRange()
+ 	scalarComparisonSwapped := expr.VectorMatching == nil && swap && op.IsComparisonOperator()
++	var divisor float64
++	divideByConstant := expr.VectorMatching == nil && !swap && op == parser.DIV
++	if divideByConstant {
++		scalar := right[0].Floats
++		divisor = scalar[0].F
++		bits := math.Float64bits(divisor)
++		for _, point := range scalar[1:] {
++			if math.Float64bits(point.F) != bits {
++				divideByConstant = false
++				break
++			}
++		}
++	}
+ 	emitted := make([]int, 0, len(left))
+ 	for i, series := range left {
+ 		if err := contextDone(ctx, "expression evaluation"); err != nil {
+@@ -235,42 +249,56 @@
+ 		}
+ 		other := right[slot.rightOrdinal].Floats
+ 		result := points[:0]
+-		j := 0
+-		for k, p := range points {
+-			if k%256 == 0 {
+-				if err := contextDone(ctx, "expression evaluation"); err != nil {
+-					ev.error(err)
+-				}
+-			}
+-			switch {
+-			case len(other) == numSteps && len(points) == numSteps:
+-				j = k
+-			case len(other) == numSteps:
+-				j = int((p.T - ev.startTimestamp) / ev.interval)
+-			default:
+-				for j < len(other) && other[j].T < p.T {
+-					j++
+-				}
+-				if j < len(other) && other[j].T != p.T {
++		if divideByConstant {
++			// Division by a fixed scalar keeps all points on the input
++			// grid. Retain the usual sample accounting and ordering.
++			for i := range points {
++				if i%256 == 0 {
++					if err := contextDone(ctx, "expression evaluation"); err != nil {
++						ev.error(err)
++					}
++				}
++				points[i].F /= divisor
++			}
++			result = points
++		} else {
++			j := 0
++			for k, p := range points {
++				if k%256 == 0 {
++					if err := contextDone(ctx, "expression evaluation"); err != nil {
++						ev.error(err)
++					}
++				}
++				switch {
++				case len(other) == numSteps && len(points) == numSteps:
++					j = k
++				case len(other) == numSteps:
++					j = int((p.T - ev.startTimestamp) / ev.interval)
++				default:
++					for j < len(other) && other[j].T < p.T {
++						j++
++					}
++					if j < len(other) && other[j].T != p.T {
++						continue
++					}
++				}
++				if j == len(other) {
++					break
++				}
++				lf, rf := p.F, other[j].F
++				if swap {
++					lf, rf = rf, lf
++				}
++				f, _, keep, _, _ := vectorElemBinop(op, lf, rf, nil, nil, pos, ev.strictCompatibility)
++				if expr.ReturnBool {
++					f = btos(keep)
++				} else if !keep {
+ 					continue
+-				}
+-			}
+-			if j == len(other) {
+-				break
+-			}
+-			lf, rf := p.F, other[j].F
+-			if swap {
+-				lf, rf = rf, lf
+-			}
+-			f, _, keep, _, _ := vectorElemBinop(op, lf, rf, nil, nil, pos, ev.strictCompatibility)
+-			if expr.ReturnBool {
+-				f = btos(keep)
+-			} else if !keep {
+-				continue
+-			} else if scalarComparisonSwapped {
+-				f = rf
+-			}
+-			result = append(result, FPoint{T: p.T, F: f})
++				} else if scalarComparisonSwapped {
++					f = rf
++				}
++				result = append(result, FPoint{T: p.T, F: f})
++			}
+ 		}
+ 		if len(result) == 0 {
+ 			putFPointSlice(points, ev.strictCompatibility)

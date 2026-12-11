@@ -70,6 +70,26 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		}
 	}
 	req.Matchers = wireMatchers(matchers)
+	var declinedRange selectCapabilities
+	if demand != nil && demand.rangeFunc != "" {
+		b := q.backends[0]
+		capability := rangeCapability(demand.aggregate.Op)
+		if b.selectCapabilities()&capability != 0 {
+			if offer, ok := demand.rangeRequest(req, hints); ok {
+				set, err := b.selectRange(ctx, offer)
+				if err == nil {
+					return set
+				}
+				b.capabilities.And(^uint32(capability))
+				if ctx.Err() != nil {
+					return storage.ErrSeriesSet(ctx.Err())
+				}
+				declinedRange = capability
+			}
+		}
+		// Range demand cannot be reused as an ordinary aggregate demand.
+		demand = nil
+	}
 
 	positions := make(map[string]int)
 	var all []*series
@@ -143,7 +163,7 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		case alignedStart == nil:
 			err = b.selectSeries(ctx, req, func(in promwire.Series) error { return visit(in, false) })
 		default:
-			err = b.selectWithDemand(ctx, req, *alignedStart, visit)
+			err = b.selectWithDemand(ctx, req, *alignedStart, declinedRange, visit)
 		}
 		if err != nil {
 			var tooMany promql.ErrTooManySamples

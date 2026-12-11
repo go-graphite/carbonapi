@@ -1,0 +1,195 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2782,6 +2782,9 @@
+ 
+ 	switch e := expr.(type) {
+ 	case *parser.AggregateExpr:
++		if mat, ws, ok := ev.evalPushedRange(ctx, e.Expr, true); ok {
++			return mat, ws
++		}
+ 		if vs, ok := e.Expr.(*parser.VectorSelector); ok {
+ 			if pushed, ok := vs.UnexpandedSeriesSet.(interface{ AggregatePushedDown() bool }); ok {
+ 				ws, err := checkAndExpandSeriesSet(ctx, vs)
+@@ -2840,6 +2843,9 @@
+ 		return result, warnings
+ 
+ 	case *parser.Call:
++		if mat, ws, ok := ev.evalPushedRange(ctx, e, false); ok {
++			return mat, ws
++		}
+ 		if ev.strictCompatibility && ev.mqeMetadata == nil && ev.startTimestamp == ev.endTimestamp && (e.Func.Name == "sort" || e.Func.Name == "sort_desc") {
+ 			return ev.evalWithMetadata(ctx, expr)
+ 		}
+@@ -6431,6 +6437,11 @@
+ 		if e.Op == parser.COUNT_VALUES || (e.Op == parser.TOPK || e.Op == parser.BOTTOMK) && ev.startTimestamp == ev.endTimestamp {
+ 			return actual()
+ 		}
++		if vs, plan := rangePushdownSelector(e.Expr); plan != nil {
++			if _, grouped, pushed, _ := plan.RangePushdown(); grouped && pushed {
++				return ev.mqeExprMetadata(vs)
++			}
++		}
+ 		inner, known := ev.mqeExprMetadata(e.Expr)
+ 		if vs, ok := e.Expr.(*parser.VectorSelector); ok {
+ 			if pushed, ok := vs.UnexpandedSeriesSet.(interface{ AggregatePushedDown() bool }); ok && pushed.AggregatePushedDown() {
+--- a/vendor/github.com/prometheus/prometheus/promql/parallel.go
++++ b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+@@ -87,6 +87,12 @@
+ 			safe, ok := series.(interface{ ConcurrentIterators() bool })
+ 			if !ok || !safe.ConcurrentIterators() {
+ 				return nil, warnings, false
++			}
++		}
++		if plan, ok := vs.UnexpandedSeriesSet.(rangePushdownPlan); ok {
++			if planned, _, pushed, rawCount := plan.RangePushdown(); planned && pushed {
++				count += rawCount
++				continue
+ 			}
+ 		}
+ 		count += len(vs.Series)
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
+@@ -0,0 +1,143 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
++
++package promql
++
++import (
++	"context"
++	"fmt"
++	"slices"
++
++	"github.com/prometheus/prometheus/promql/parser"
++	"github.com/prometheus/prometheus/schema"
++	"github.com/prometheus/prometheus/tsdb/chunkenc"
++	"github.com/prometheus/prometheus/util/annotations"
++)
++
++type rangePushdownPlan interface {
++	RangePushdown() (planned, grouped, pushed bool, sourceSeries int)
++}
++
++func rangePushdownSelector(expr parser.Expr) (*parser.VectorSelector, rangePushdownPlan) {
++	call, ok := expr.(*parser.Call)
++	if !ok || len(call.Args) != 1 {
++		return nil, nil
++	}
++	ms, ok := call.Args[0].(*parser.MatrixSelector)
++	if !ok {
++		return nil, nil
++	}
++	vs, ok := ms.VectorSelector.(*parser.VectorSelector)
++	if !ok {
++		return nil, nil
++	}
++	plan, _ := vs.UnexpandedSeriesSet.(rangePushdownPlan)
++	return vs, plan
++}
++
++// Acknowledged rows are evaluated values on the selector's grid. Reading them
++// as an instant selector would carry values across empty steps and filter float
++// bits that happen to equal a staleness marker.
++func (ev *evaluator) evalPushedRange(ctx context.Context, expr parser.Expr, grouped bool) (Matrix, annotations.Annotations, bool) {
++	vs, plan := rangePushdownSelector(expr)
++	if !ev.strictCompatibility || plan == nil {
++		return nil, nil, false
++	}
++	if planned, aggregating, _, _ := plan.RangePushdown(); !planned || grouped != aggregating {
++		return nil, nil, false
++	}
++	warnings, err := checkAndExpandSeriesSet(ctx, vs)
++	if err != nil {
++		ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
++	}
++	if _, _, pushed, _ := plan.RangePushdown(); !pushed {
++		return nil, nil, false
++	}
++
++	fn := expr.(*parser.Call).Func.Name
++	dropName := fn != "first_over_time" && fn != "last_over_time"
++	offset := durationMilliseconds(vs.Offset)
++	mat := make(Matrix, 0, len(vs.Series))
++	var lastInputs map[string]uint32
++	if grouped {
++		lastInputs = make(map[string]uint32, len(vs.Series))
++	}
++	var it chunkenc.Iterator
++	for _, s := range vs.Series {
++		if err := contextDone(ctx, "expression evaluation"); err != nil {
++			ev.error(err)
++		}
++		metric := s.Labels()
++		if dropName && !grouped {
++			metric = metric.DropReserved(schema.IsMetadataLabel)
++		}
++		var order []uint32
++		if grouped {
++			order = s.(interface{ RangeGroupOrder() []uint32 }).RangeGroupOrder()
++		}
++		var points []FPoint
++		var rank, last uint32
++		nextOrder := 0
++		it = s.Iterator(it)
++		for i, typ := 0, it.Next(); typ != chunkenc.ValNone; i, typ = i+1, it.Next() {
++			if typ != chunkenc.ValFloat {
++				ev.errorf("invalid pushed range sample type")
++			}
++
++			if grouped && i == nextOrder {
++				if len(order) < 2 {
++					ev.errorf("truncated pushed range order")
++				}
++				rank = order[0]
++				nextOrder += int(order[1])
++				order = order[2:]
++			}
++			t, f := it.At()
++			ts := t + offset
++			if ts < ev.startTimestamp {
++				continue
++			}
++			if ts > ev.endTimestamp {
++				break
++			}
++			if points == nil {
++				points = ev.getFPointSlice(min(ev.numSteps(), 16))
++			}
++			points = append(points, FPoint{T: ts, F: f})
++			if grouped {
++				last = max(last, rank)
++			}
++			if vs.Timestamp != nil {
++				// The range function sees the same window at every step.
++				for step := 1; step < ev.numSteps(); step++ {
++					points = append(points, FPoint{T: ts + int64(step)*ev.interval, F: f})
++				}
++				break
++			}
++		}
++		if err := it.Err(); err != nil {
++			ev.error(err)
++		}
++		if len(points) > 0 {
++			mat = append(mat, Series{Metric: metric, Floats: points, DropName: dropName && !grouped})
++			ev.currentSamples += len(points)
++			if grouped {
++				lastInputs[metric.MapKey()] = last
++			}
++		}
++	}
++	if grouped {
++		// Metadata includes even empty input series. Actual aggregation
++		// values follow the last sampled input in this evaluator's grid,
++		// which can be a shard of the grid fetched from storage.
++		slices.SortFunc(mat, func(a, b Series) int {
++			return int(lastInputs[a.Metric.MapKey()]) - int(lastInputs[b.Metric.MapKey()])
++		})
++	} else if mat.ContainsSameLabelset() {
++		ev.errorf("vector cannot contain metrics with the same labelset")
++	}
++	ev.samplesStats.UpdatePeak(ev.currentSamples)
++	return mat, warnings, true
++}

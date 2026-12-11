@@ -26,6 +26,7 @@ type selectDemand struct {
 	aggregate promwire.SelectAggregate
 	join      *joinKeyDemand
 	peer      bool
+	rangeFunc string
 }
 
 // PrepareSelectDemand is called by the strict engine before selector loading.
@@ -46,7 +47,11 @@ func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int) {
 		return
 	}
 	q.demands = planJoinKeys(unwrapDemandParens(stmt.Expr), grid.Start, grid.End, grid.Step, sampleLimit)
+	rangeCaps := q.backends[0].selectCapabilities() & selectRangeCapabilities
 	parser.Inspect(stmt.Expr, func(n parser.Node, path []parser.Node) error {
+		if call, ok := n.(*parser.Call); rangeCaps != 0 && ok {
+			q.prepareRangeDemand(call, path, grid, rangeCaps)
+		}
 		agg, ok := n.(*parser.AggregateExpr)
 		if !ok || agg.Param != nil {
 			return nil
@@ -74,12 +79,16 @@ func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int) {
 		}
 		spec := grid
 		spec.Op, spec.Grouping, spec.Without = op, slices.Clone(agg.Grouping), agg.Without
-		if q.demands == nil {
-			q.demands = make(map[*parser.VectorSelector]*selectDemand)
-		}
-		q.demands[selector] = &selectDemand{aggregate: spec}
+		q.addDemand(selector, &selectDemand{aggregate: spec})
 		return nil
 	})
+}
+
+func (q *querier) addDemand(selector *parser.VectorSelector, demand *selectDemand) {
+	if q.demands == nil {
+		q.demands = make(map[*parser.VectorSelector]*selectDemand)
+	}
+	q.demands[selector] = demand
 }
 
 func aggregateOperator(op parser.ItemType) promwire.AggregateOp {
@@ -158,6 +167,6 @@ func (b backend) selectPlanned(ctx context.Context, req promwire.SelectRequest, 
 		return fmt.Errorf("invalid Select aggregate source counts")
 	}
 	decode := selectDecoder(req, func(row promwire.Series) error { return visit(row, sourceSeries) })
-	err := b.readSelectWithCapabilities(ctx, selectPath, req, decode, true, required, inspect)
+	err := b.readSelectWithCapabilities(ctx, selectPath, req, decode, selectAllCapabilities, required, inspect)
 	return peer, err
 }

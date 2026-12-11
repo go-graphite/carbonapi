@@ -2,6 +2,8 @@ package promwire
 
 const ContentType = "application/x-carbon-prometheus-protobuf"
 const version = 1
+const windowVersion = 4
+const selectWindow = 2
 
 type Matcher struct{ Name, Value, Type string }
 
@@ -20,6 +22,16 @@ type SelectRequest struct {
 	JoinSeriesLimit    uint32
 	JoinPeer           bool
 	Aggregate          SelectAggregate
+	Range              SelectRange
+}
+
+// SelectRange describes the inclusive grid of a range function's input
+// windows. Start and End on SelectRequest remain the raw fetch bounds.
+type SelectRange struct {
+	Function   string
+	Start, End int64
+	Step       int64
+	Width      int64
 }
 
 type AggregateOp uint8
@@ -45,7 +57,11 @@ type SelectAggregate struct {
 }
 
 func EncodeSelectRequest(r SelectRequest) []byte {
-	b := appendInt(nil, 1, version)
+	wireVersion := int64(version)
+	if r.Range.Function != "" {
+		wireVersion = windowVersion
+	}
+	b := appendInt(nil, 1, wireVersion)
 	b = appendString(b, 2, r.Tenant)
 	for _, m := range r.Matchers {
 		matcher := appendString(nil, 1, m.Name)
@@ -61,6 +77,14 @@ func EncodeSelectRequest(r SelectRequest) []byte {
 	}
 	if r.Label != "" {
 		b = appendString(b, 8, r.Label)
+	}
+	if grid := r.Range; grid.Function != "" {
+		b = appendInt(b, 9, grid.Step)
+		b = appendInt(b, 10, grid.Width)
+		b = appendString(b, 11, grid.Function)
+		b = appendInt(b, 13, selectWindow)
+		b = appendInt(b, 14, grid.Start)
+		b = appendInt(b, 15, grid.End)
 	}
 	if r.FederatedDiscovery {
 		b = appendInt(b, 16, 1)

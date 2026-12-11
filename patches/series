@@ -44,3 +44,14 @@ prometheus-count-window-appends.patch
 prometheus-range-join-key-lookup.patch
 prometheus-aggregate-pushdown-result.patch
 prometheus-reuse-counter-windows.patch
+prometheus-range-pushdown-result.patch
+prometheus-size-pushed-range-points.patch
+prometheus-decode-constant-range-grid.patch
+prometheus-divide-float-range-by-constant.patch
+prometheus-reuse-float-aggregation-output.patch
+prometheus-skip-float-aggregation-input-copy.patch
+prometheus-reuse-float-binary-matrix.patch
+prometheus-canonical-group-sum-nan.patch
+prometheus-skip-unrecorded-trace-formatting.patch
+prometheus-size-range-output-points.patch
+prometheus-test-range-point-pool-bytes.patch
