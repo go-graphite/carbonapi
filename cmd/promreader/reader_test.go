@@ -166,7 +166,7 @@ func TestSelectHTTPDifferential(t *testing.T) {
 			wire := &http.Transport{}
 			t.Cleanup(wire.CloseIdleConnections)
 			local := localSelectTransport{selectRows: app.Carbonserver.SelectInProcess, wire: wire}
-			var typed int
+			var typed, offers int
 			start := func(transport http.RoundTripper, frontend promapi.FrontendOptions) *promapi.API {
 				t.Helper()
 				p := cfg.Prometheus
@@ -177,6 +177,9 @@ func TestSelectHTTPDifferential(t *testing.T) {
 				return api
 			}
 			candidate := readerHandler(start(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get(prom.SelectAggregateHeader) == prom.SelectRangePushdownMode {
+					offers++
+				}
 				res, err := local.RoundTrip(r)
 				if err == nil {
 					if _, ok := res.Body.(promapi.SelectRows); ok {
@@ -193,22 +196,22 @@ func TestSelectHTTPDifferential(t *testing.T) {
 			for _, tc := range []struct {
 				name, path, tenant, encoding, marker string
 				status                               int
-				typed                                bool
+				route                                selectRoute
 			}{
-				{"instant", "/api/v1/query?query=gamma&time=0.004", fixtureTenant, "", "1.25", 200, true},
-				{"range", "/api/v1/query_range?query=gamma&start=0.004&end=0.005&step=0.001", fixtureTenant, "", "+Inf", 200, true},
-				{"empty join suppresses unused annotations", instant(emptyRatio, "0.005"), fixtureTenant, "", `"result":[]}}`, 200, true},
-				{"annotation from first equivalent expression", instant("increase(gamma[20ms]) /\n increase(gamma[20ms])", "0.005"), fixtureTenant, "", `\"gamma\" (1:10)`, 200, true},
-				{"grouped range mean", meanPath, fixtureTenant, "", `"0.25"`, 200, true},
-				{"grouped subquery order", instant(groupedSubquery, "0.004"), fixtureTenant, "", `"id":"b"},"value":[0.004,"1.25"]},{"metric":{"id":"a"`, 200, true},
-				{"stale and signed zero", "/api/v1/query?query=alpha%5B20ms%5D&time=0.011", fixtureTenant, "", "NaN", 200, true},
-				{"series", "/api/v1/series?match%5B%5D=gamma&start=0&end=1", fixtureTenant, "", "gamma", 200, true},
-				{"label values", "/api/v1/label/__name__/values?start=0&end=1", fixtureTenant, "gzip", "", 200, false},
-				{"frontend", "/prometheus/api/v1/query?query=gamma&time=0.004", fixtureTenant, "gzip, identity;q=0", "", 200, true},
-				{"build info", "/api/v1/status/buildinfo", fixtureTenant, "", "Grafana Mimir", 200, false},
-				{"frontend build info", "/prometheus/api/v1/status/buildinfo", fixtureTenant, "", "Grafana Mimir", 200, false},
-				{"invalid query", "/api/v1/query?query=%28&time=1", fixtureTenant, "", "parse error", 400, false},
-				{"unauthorized", "/api/v1/query?query=gamma&time=0.004", "other", "", "", 401, false},
+				{"instant", "/api/v1/query?query=gamma&time=0.004", fixtureTenant, "", "1.25", 200, routeTyped},
+				{"range", "/api/v1/query_range?query=gamma&start=0.004&end=0.005&step=0.001", fixtureTenant, "", "+Inf", 200, routeTyped},
+				{"empty join suppresses unused annotations", instant(emptyRatio, "0.005"), fixtureTenant, "", `"result":[]}}`, 200, routeOffer},
+				{"annotation from first equivalent expression", instant("increase(gamma[20ms]) /\n increase(gamma[20ms])", "0.005"), fixtureTenant, "", `\"gamma\" (1:10)`, 200, routeOffer},
+				{"grouped range mean", meanPath, fixtureTenant, "", `"0.25"`, 200, routeTyped},
+				{"grouped subquery order", instant(groupedSubquery, "0.004"), fixtureTenant, "", `"id":"b"},"value":[0.004,"1.25"]},{"metric":{"id":"a"`, 200, routeTyped},
+				{"stale and signed zero", "/api/v1/query?query=alpha%5B20ms%5D&time=0.011", fixtureTenant, "", "NaN", 200, routeTyped},
+				{"series", "/api/v1/series?match%5B%5D=gamma&start=0&end=1", fixtureTenant, "", "gamma", 200, routeTyped},
+				{"label values", "/api/v1/label/__name__/values?start=0&end=1", fixtureTenant, "gzip", "", 200, routeOther},
+				{"frontend", "/prometheus/api/v1/query?query=gamma&time=0.004", fixtureTenant, "gzip, identity;q=0", "", 200, routeTyped},
+				{"build info", "/api/v1/status/buildinfo", fixtureTenant, "", "Grafana Mimir", 200, routeOther},
+				{"frontend build info", "/prometheus/api/v1/status/buildinfo", fixtureTenant, "", "Grafana Mimir", 200, routeOther},
+				{"invalid query", "/api/v1/query?query=%28&time=1", fixtureTenant, "", "parse error", 400, routeOther},
+				{"unauthorized", "/api/v1/query?query=gamma&time=0.004", "other", "", "", 401, routeOther},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					request := func(h http.Handler) *httptest.ResponseRecorder {
@@ -219,18 +222,35 @@ func TestSelectHTTPDifferential(t *testing.T) {
 						h.ServeHTTP(w, r)
 						return w
 					}
-					before := typed
+					before, beforeOffers := typed, offers
 					got, want := request(candidate), request(reference)
+					route := routeOther
+					if typed > before {
+						route = routeTyped
+					} else if offers > beforeOffers {
+						route = routeOffer
+					}
 					if got.Code != tc.status || want.Code != got.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) ||
 						got.Header().Get("Content-Encoding") != want.Header().Get("Content-Encoding") ||
-						!strings.Contains(got.Body.String(), tc.marker) || (typed > before) != tc.typed {
-						t.Fatalf("typed %d %q (Select %t), wire %d %q", got.Code, got.Body, typed > before, want.Code, want.Body)
+						!strings.Contains(got.Body.String(), tc.marker) || route != tc.route {
+						t.Fatalf("typed %d %q (route %d, want %d), wire %d %q", got.Code, got.Body, route, tc.route, want.Code, want.Body)
 					}
 				})
 			}
 		})
 	}
 }
+
+// selectRoute is how the candidate reached the backend for one request.
+// Earlier cases teach the frontend the backend's range capability, so the
+// join cases offer range evaluation, which uses the wire decoder.
+type selectRoute int
+
+const (
+	routeOther selectRoute = iota
+	routeTyped
+	routeOffer
+)
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 

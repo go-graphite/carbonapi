@@ -280,7 +280,7 @@ func TestRangeOfferUsesOrdinaryFetch(t *testing.T) {
 			q := querier{queryable: queryable{
 				tenant: "demo", backends: []backend{b}, limits: QueryLimits{MaxSamples: math.MaxInt},
 			}}
-			set := q.selectSeries(t.Context(), hints, matchers, &alignedStart, demand)
+			set := q.selectSeries(t.Context(), hints, matchers, &alignedStart, demand, nil)
 			server.Close()
 			if got, want := set.Next(), tc.source && tc.advertisesRange; got != want || set.Err() != nil {
 				t.Fatalf("got source row %t, want %t, error %v", got, want, set.Err())

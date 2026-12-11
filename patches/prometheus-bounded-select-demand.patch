@@ -1,0 +1,65 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -843,15 +843,23 @@
+ 		maxSamples = math.MaxInt
+ 		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
+ 	}
+-	if query.strictCompatibility && memory == nil && !query.sampleStats.EnablePerStepStats &&
+-		!ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval {
+-		if planner, ok := querier.(interface {
+-			PrepareSelectDemand(*parser.EvalStmt, int)
+-		}); ok {
+-			planner.PrepareSelectDemand(s, ng.maxSamplesPerQuery)
+-		}
++	planner, canPlan := querier.(interface {
++		PrepareSelectDemand(*parser.EvalStmt, int, bool) bool
++		FinishSelectDemand()
++		SelectDemandParsed(context.Context, *storage.SelectHints, *parser.VectorSelector) storage.SeriesSet
++	})
++	planned := canPlan && (query.strictCompatibility || ng.rangeParallelism > 1) &&
++		memory == nil && !query.sampleStats.EnablePerStepStats &&
++		!ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval &&
++		planner.PrepareSelectDemand(s, ng.maxSamplesPerQuery, query.strictCompatibility)
++	var selectDemand func(context.Context, *storage.SelectHints, *parser.VectorSelector) storage.SeriesSet
++	if planned && !query.strictCompatibility {
++		selectDemand = planner.SelectDemandParsed
++	}
++	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil, selectDemand)
++	if planned {
++		planner.FinishSelectDemand()
+ 	}
+-	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil)
+ 	prepareSpanTimer.Finish()
+ 
+ 	// Modify the offset of vector and matrix selectors for the @ modifier
+@@ -1186,7 +1194,9 @@
+ 	return interval
+ }
+ 
+-func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility, meterSteps bool) {
++func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility, meterSteps bool,
++	selectDemand func(context.Context, *storage.SelectHints, *parser.VectorSelector) storage.SeriesSet,
++) {
+ 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
+ 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
+ 	// the variable.
+@@ -1245,6 +1255,8 @@
+ 					}
+ 					selectSeries = func() storage.SeriesSet { return q.SelectParsed(ctx, hints, alignedStart, n) }
+ 				}
++			} else if selectDemand != nil {
++				selectSeries = func() storage.SeriesSet { return selectDemand(ctx, hints, n) }
+ 			}
+ 			evalRange = 0
+ 			deferSelect := strictCompatibility && mqeDefersSelector(n, path)
+--- a/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
+@@ -43,7 +43,7 @@
+ // bits that happen to equal a staleness marker.
+ func (ev *evaluator) evalPushedRange(ctx context.Context, expr parser.Expr, grouped bool) (Matrix, annotations.Annotations, bool) {
+ 	vs, plan := rangePushdownSelector(expr)
+-	if !ev.strictCompatibility || plan == nil {
++	if plan == nil {
+ 		return nil, nil, false
+ 	}
+ 	if planned, aggregating, _, _ := plan.RangePushdown(); !planned || grouped != aggregating {

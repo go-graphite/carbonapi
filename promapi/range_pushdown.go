@@ -10,8 +10,6 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
@@ -32,15 +30,21 @@ func rangeCapability(op promwire.AggregateOp) selectCapabilities {
 	return selectRangePushdown
 }
 
-// Only grouped ranges and range operands of a vector join offer evaluation.
-// Keep the existing join-key demand and the read order of deferred set operators.
-func (q *querier) prepareRangeDemand(call *parser.Call, path []parser.Node, grid promwire.SelectAggregate, caps selectCapabilities) {
-	switch call.Func.Name {
+func rangeDemandFunction(name string) bool {
+	switch name {
 	case "rate", "increase", "irate", "delta", "idelta", "resets", "changes",
 		"avg_over_time", "sum_over_time", "count_over_time", "min_over_time", "max_over_time",
 		"first_over_time", "last_over_time", "present_over_time", "stddev_over_time", "stdvar_over_time",
 		"mad_over_time", "ts_of_first_over_time", "ts_of_last_over_time", "ts_of_min_over_time", "ts_of_max_over_time":
-	default:
+		return true
+	}
+	return false
+}
+
+// Only grouped ranges and range operands of a vector join offer evaluation.
+// Keep the existing join-key demand and the read order of deferred set operators.
+func (q *querier) prepareRangeDemand(call *parser.Call, path []parser.Node, grid promwire.SelectAggregate, caps selectCapabilities) {
+	if !rangeDemandFunction(call.Func.Name) {
 		return
 	}
 	if len(call.Args) != 1 || len(path) == 0 {
@@ -101,12 +105,12 @@ type pushedRangeSet struct {
 	seriesSet
 	rows          []storage.Series
 	grouped       bool
-	sourceSeries  int
+	source        selectInputCounts
 	rateInfoNames []string
 }
 
 func (s *pushedRangeSet) RangePushdown() (planned, grouped, pushed bool, sourceSeries int) {
-	return true, s.grouped, true, s.sourceSeries
+	return true, s.grouped, true, s.source.series
 }
 
 func (s *pushedRangeSet) RangeRateInfoNames() []string { return s.rateInfoNames }
@@ -164,7 +168,7 @@ func (s *rangeResultSeries) RangeGroupConstantGrid() (start, step int64, value f
 var errInvalidRangeResult = errors.New("invalid Select range result")
 
 // A nil set and nil error means the ordinary response was consumed by visit.
-func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, required selectCapabilities, key *[ed25519.PublicKeySize]byte, visit func(promwire.Series) error) (*pushedRangeSet, error) {
+func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, required selectCapabilities, key *[ed25519.PublicKeySize]byte, seriesLimit, sampleLimit int, visit func(promwire.Series) error) (*pushedRangeSet, error) {
 	set := &pushedRangeSet{grouped: req.Aggregate.Op != promwire.AggregateNone}
 	var declined bool
 	var info *signedRangeRateInfo
@@ -192,21 +196,20 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 		default:
 			return errInvalidRangeResult
 		}
-		fields := strings.Fields(header.Get(selectAggregateCountsHeader))
-		if len(fields) == 2 {
-			series, seriesErr := strconv.Atoi(fields[0])
-			samples, samplesErr := strconv.Atoi(fields[1])
-			if seriesErr == nil && samplesErr == nil && series >= 0 && samples >= 0 {
-				set.sourceSeries = series
-				if req.Range.RateInfo {
-					var err error
-					info, err = readSignedRangeRateInfo(header, req, series, samples)
-					return err
-				}
-				return nil
-			}
+		counts, ok := parseSelectInputCounts(header.Get(selectAggregateCountsHeader))
+		if !ok {
+			return errInvalidRangeResult
 		}
-		return errInvalidRangeResult
+		if err := counts.check(seriesLimit, sampleLimit); err != nil {
+			return err
+		}
+		set.source = counts
+		if req.Range.RateInfo {
+			var err error
+			info, err = readSignedRangeRateInfo(header, req, counts.series, counts.samples)
+			return err
+		}
+		return nil
 	}
 	decodeLabels := selectLabelDecoder{builder: labels.NewScratchBuilder(16)}
 	seen := make(map[string]struct{})
@@ -221,11 +224,11 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 				return err
 			}
 			key := ls.MapKey()
-			if _, duplicate := seen[key]; duplicate || len(set.rows) >= set.sourceSeries {
+			if _, duplicate := seen[key]; duplicate || len(set.rows) >= set.source.series {
 				return errInvalidRangeResult
 			}
 			count := len(row.Samples) + row.ChunkSamples
-			if !validRangeOrder(row.RangeOrder, set.grouped, count, set.sourceSeries) {
+			if !validRangeOrder(row.RangeOrder, set.grouped, count, set.source.series) {
 				return errInvalidRangeResult
 			}
 			s := &rangeResultSeries{
@@ -256,7 +259,7 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 	}
 	if info != nil {
 		if key == nil || !ed25519.Verify(key[:], info.hash.Sum(nil), info.signature) ||
-			!set.grouped && len(set.rows) != set.sourceSeries {
+			!set.grouped && len(set.rows) != set.source.series {
 			return nil, errInvalidRangeRateInfo
 		}
 		set.rateInfoNames = info.names

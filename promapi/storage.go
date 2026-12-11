@@ -37,21 +37,45 @@ func (q queryable) Querier(mint, maxt int64) (storage.Querier, error) {
 
 type querier struct {
 	queryable
-	mint, maxt int64
-	demands    map[*parser.VectorSelector]*selectDemand
+	mint, maxt   int64
+	demands      map[*parser.VectorSelector]*selectDemand
+	demandBudget *selectDemandBudget
 }
 
 func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
-	return q.selectSeries(ctx, hints, matchers, nil, nil)
+	return q.selectSeries(ctx, hints, matchers, nil, nil, nil)
 }
 
 // SelectParsed is called by the strict evaluator with the original matcher
 // slice. Keep its order and repeated matchers when constructing the request.
 func (q *querier) SelectParsed(ctx context.Context, hints *storage.SelectHints, alignedStart int64, selector *parser.VectorSelector) storage.SeriesSet {
-	return q.selectSeries(ctx, hints, selector.LabelMatchers, &alignedStart, q.demands[selector])
+	return q.selectParsedDemand(ctx, hints, &alignedStart, selector)
 }
 
-func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, alignedStart *int64, demand *selectDemand) storage.SeriesSet {
+// SelectDemandParsed keeps the ordinary bounds and metadata choices of the
+// parallel engine. Only the optional operation differs.
+func (q *querier) SelectDemandParsed(ctx context.Context, hints *storage.SelectHints, selector *parser.VectorSelector) storage.SeriesSet {
+	return q.selectParsedDemand(ctx, hints, nil, selector)
+}
+
+func (q *querier) selectParsedDemand(ctx context.Context, hints *storage.SelectHints, alignedStart *int64, selector *parser.VectorSelector) storage.SeriesSet {
+	demand := q.demands[selector]
+	if q.demandBudget == nil {
+		return q.selectSeries(ctx, hints, selector.LabelMatchers, alignedStart, demand, nil)
+	}
+	var counts selectInputCounts
+	set := q.selectSeries(ctx, hints, selector.LabelMatchers, alignedStart, demand, &counts)
+	read := selectDemandRead{selector: selector, counts: counts}
+	if counts.changed {
+		read.raw = func() storage.SeriesSet {
+			return q.selectSeries(ctx, hints, selector.LabelMatchers, alignedStart, nil, nil)
+		}
+	}
+	q.demandBudget.reads = append(q.demandBudget.reads, read)
+	return set
+}
+
+func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, alignedStart *int64, demand *selectDemand, proof *selectInputCounts) storage.SeriesSet {
 	req := promwire.SelectRequest{Tenant: q.tenant, Start: q.mint, End: q.maxt,
 		KeepSourceSeries: q.remoteRead, AcceptXOR: q.readXOR && len(q.backends) == 1}
 	// PromQL supplies the inclusive selector window, already widened for
@@ -89,6 +113,11 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		decodeLabels = decoder.decode
 	}
 	var pushed, joinPeer bool
+	var original selectInputCounts
+	demandSampleLimit := math.MaxInt
+	if q.demandBudget != nil {
+		demandSampleLimit = int(q.demandBudget.limit)
+	}
 	for _, b := range q.backends {
 		visit := func(in promwire.Series, sourceSeries bool) error {
 			// Remote read has its own sample budget. Query evaluation accounts
@@ -142,21 +171,31 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			demand = nil
 			capability := rangeCapability(rangeDemand.aggregate.Op)
 			if b.selectCapabilities()&capability != 0 {
-				ordinary, required := b.applySelectCapabilities(req, *alignedStart)
+				ordinary := req
+				var required selectCapabilities
+				if alignedStart != nil {
+					ordinary, required = b.applySelectCapabilities(req, *alignedStart)
+				}
 				if offer, ok := rangeDemand.rangeRequest(ordinary, hints); ok {
 					key := b.rangeRateInfoKey(offer.Range.Function, matchers)
 					offer.Range.RateInfo = key != nil
-					set, err := b.selectRange(ctx, offer, required, key, func(row promwire.Series) error {
+					set, err := b.selectRange(ctx, offer, required, key, q.limits.MaxFetchedSeries, demandSampleLimit, func(row promwire.Series) error {
 						return visit(row, required&selectSourceSeries != 0)
 					})
 					if err == nil {
 						if set != nil {
+							if proof != nil {
+								*proof = set.source
+							}
 							return set
 						}
 						break
 					}
 					if ctx.Err() != nil {
 						return storage.ErrSeriesSet(ctx.Err())
+					}
+					if errors.Is(err, errSelectDemandLimit) {
+						return q.selectSeries(ctx, hints, matchers, alignedStart, nil, proof)
 					}
 					declinedRange = capability
 					if errors.Is(err, errInvalidRangeRateInfo) {
@@ -181,11 +220,11 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 				return visit(row, req.KeepSourceSeries)
 			})
 		case enhanced:
-			joinPeer, err = b.selectPlanned(ctx, offered, *alignedStart, math.MaxInt, &pushed, visit)
+			joinPeer, original, err = b.selectPlanned(ctx, offered, alignedStart, demandSampleLimit, q.limits.MaxFetchedSeries, proof != nil, &pushed, visit)
 			if err != nil && ctx.Err() == nil {
 				// Enhanced reads have private state. Retry from the original
 				// bounds and matcher order before exposing any rows or error.
-				return q.selectSeries(ctx, hints, matchers, alignedStart, nil)
+				return q.selectSeries(ctx, hints, matchers, alignedStart, nil, proof)
 			}
 		case alignedStart == nil:
 			err = b.selectSeries(ctx, req, func(in promwire.Series) error { return visit(in, false) })
@@ -222,6 +261,18 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 	}
 	if joinPeer {
 		demand.join.recordPeer(all)
+	}
+	if proof != nil {
+		switch {
+		case pushed:
+			*proof = original
+		case original.changed:
+			*proof = selectInputCounts{series: len(all), samples: original.samples, proven: original.samples >= count, changed: true}
+		default:
+			*proof = selectInputCounts{series: len(all), samples: count, proven: !slices.ContainsFunc(all, func(row *series) bool {
+				return !row.FloatOnly()
+			})}
+		}
 	}
 	if pushed {
 		return pushedAggregateSet{SeriesSet: &seriesSet{series: all}}

@@ -43,7 +43,7 @@ func rangePushdownSelector(expr parser.Expr) (*parser.VectorSelector, rangePushd
 // bits that happen to equal a staleness marker.
 func (ev *evaluator) evalPushedRange(ctx context.Context, expr parser.Expr, grouped bool) (Matrix, annotations.Annotations, bool) {
 	vs, plan := rangePushdownSelector(expr)
-	if !ev.strictCompatibility || plan == nil {
+	if plan == nil {
 		return nil, nil, false
 	}
 	if planned, aggregating, _, _ := plan.RangePushdown(); !planned || grouped != aggregating {
