@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -24,8 +23,6 @@ type PrometheusConfig struct {
 
 // IsZero omits the disabled Prometheus settings from serialized configuration.
 func (c PrometheusConfig) IsZero() bool { return !c.Enabled }
-
-var tenantID = regexp.MustCompile(`^[a-zA-Z0-9!_.*'()-]{1,150}$`)
 
 func (c PrometheusConfig) Validate() error {
 	if !c.Enabled {
@@ -63,7 +60,7 @@ func (c PrometheusConfig) Validate() error {
 		return errors.New("prometheus.allowed_tenants must list at least one tenant")
 	}
 	for _, tenant := range c.AllowedTenants {
-		if !tenantID.MatchString(tenant) || tenant == "." || tenant == ".." {
+		if promapi.ValidateTenantID(tenant) != nil {
 			return fmt.Errorf("invalid tenant ID %q in prometheus.allowed_tenants", tenant)
 		}
 	}

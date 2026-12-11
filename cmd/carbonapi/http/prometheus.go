@@ -23,6 +23,7 @@ func RegisterPrometheus(mux *http.ServeMux, prefix string, cfg config.Prometheus
 	}
 	api.RegisterQueries(mux, prefix)
 	api.RegisterDiscovery(mux, prefix)
+	api.RegisterControl(mux, prefix)
 	return nil
 }
 

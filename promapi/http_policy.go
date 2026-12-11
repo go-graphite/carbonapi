@@ -31,8 +31,10 @@ func (a *API) RegisterQueries(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc(frontend+"query_range", frontendHTTP(func(w http.ResponseWriter, r *http.Request) {
 		a.queryRange(w, r, true)
 	}, false))
-	mux.HandleFunc(direct+"format_query", querierHTTP(a.formatQuery, querierPolicy{}))
-	mux.HandleFunc(frontend+"format_query", querierHTTP(a.formatQuery, querierPolicy{frontend: true}))
+	mux.HandleFunc(direct+"format_query", querierHTTP(a.formatQuery, querierPolicy{flush: true}))
+	mux.HandleFunc(frontend+"format_query", querierHTTP(func(w http.ResponseWriter, r *http.Request) {
+		a.formatQueryRoute(w, r, true)
+	}, querierPolicy{frontend: true, flush: true}))
 }
 
 func setQuerierCORS(header http.Header, origin string) {
@@ -78,6 +80,7 @@ func writeFrontendResponse(w http.ResponseWriter, r *http.Request, next http.Han
 
 type querierPolicy struct {
 	discovery bool
+	flush     bool
 	getOnly   bool
 	frontend  bool
 }
@@ -99,7 +102,7 @@ func querierHTTP(next http.HandlerFunc, policy querierPolicy) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		out := &encodingWriter{ResponseWriter: w, encoding: encoding, minimum: 1, discovery: policy.discovery}
+		out := &encodingWriter{ResponseWriter: w, encoding: encoding, minimum: 1, flush: policy.discovery || policy.flush}
 		defer out.finish()
 		next(out, r)
 	}
@@ -178,7 +181,7 @@ type encodingWriter struct {
 	http.ResponseWriter
 	encoding   string
 	minimum    int
-	discovery  bool
+	flush      bool
 	status     int
 	pending    []byte
 	compressor responseCompressor
@@ -226,7 +229,7 @@ func (w *encodingWriter) Write(p []byte) (int, error) {
 
 func (w *encodingWriter) finish() error {
 	if w.compressor != nil {
-		if w.discovery {
+		if w.flush {
 			_ = w.compressor.Flush()
 		}
 		return w.compressor.Close()

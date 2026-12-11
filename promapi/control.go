@@ -1,11 +1,15 @@
 package promapi
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-graphite/carbonapi/promapi/promqlcompat"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/parser/posrange"
 )
 
 var queryParser = promqlcompat.NewParser(parser.Options{})
@@ -33,20 +37,63 @@ func (a *API) queryExpression(expression string, frontend bool) (string, error) 
 }
 
 func (a *API) formatQuery(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.parseQueryForm(w, r); !ok {
+	a.formatQueryRoute(w, r, false)
+}
+
+func (a *API) formatQueryRoute(w http.ResponseWriter, r *http.Request, frontend bool) {
+	tenant, ok := a.controlTenant(w, r)
+	if !ok {
 		return
 	}
+	err := parseBoundedForm(w, r)
+	var tooLarge *http.MaxBytesError
+	if err != nil && (frontend || errors.As(err, &tooLarge)) {
+		writeError(w, http.StatusBadRequest, "bad_data", err)
+		return
+	}
+	// The native formatting handler uses the parsed values even if an
+	// unrelated argument is malformed. The frontend rejects the whole form.
 	expression := r.Form.Get("query")
 	if err := a.limits.validateExpressionSize(expression); err != nil {
 		writeInvalidParam(w, "query", err)
 		return
 	}
-	expr, err := formatParser.ParseExpr(expression)
-	if err != nil {
-		writeInvalidParam(w, "query", err)
+	ctx, cancel := context.WithTimeout(r.Context(), a.limits.Timeout)
+	defer cancel()
+	release, ok := a.admit(w, ctx, tenant, true)
+	if !ok {
 		return
 	}
-	writeJSON(w, response{Status: "success", Data: parser.Prettify(expr)}, false)
+	defer release()
+	expr, err := formatParser.ParseExpr(expression)
+	if err != nil {
+		writeInvalidParam(w, "query", formatParseError(expression, err))
+		return
+	}
+	writeJSON(w, response{Status: "success", Data: parser.Prettify(expr)}, true)
+}
+
+// Mimir 3.0 parses fill modifiers as unknown function calls. Keep the error
+// position at the original token when the newer parser recognizes a modifier.
+func formatParseError(query string, err error) error {
+	if !strings.Contains(err.Error(), "fill") {
+		return err
+	}
+	lexer := parser.Lex(query)
+	for {
+		var token parser.Item
+		lexer.NextItem(&token)
+		switch token.Typ {
+		case parser.EOF, parser.ERROR:
+			return err
+		case parser.FILL, parser.FILL_LEFT, parser.FILL_RIGHT:
+			return &parser.ParseErr{
+				PositionRange: posrange.PositionRange{Start: token.Pos, End: token.Pos + posrange.Pos(len(token.Val))},
+				Err:           fmt.Errorf("unknown function with name %q", token.Val),
+				Query:         query,
+			}
+		}
+	}
 }
 
 func (l QueryLimits) validateExpressionSize(expression string) error {
