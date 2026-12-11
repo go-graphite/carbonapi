@@ -17,3 +17,4 @@ prometheus-fpoint-size-pool.patch
 prometheus-instant-group-order.patch
 prometheus-empty-binary-metadata.patch
 prometheus-subquery-range-sum.patch
+prometheus-estimated-memory.patch

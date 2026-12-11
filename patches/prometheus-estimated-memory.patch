@@ -1,0 +1,894 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -190,8 +190,9 @@
+ 
+ // query implements the Query interface.
+ type query struct {
+-	rangeShards         int
+-	strictCompatibility bool
++	rangeShards          int
++	strictCompatibility  bool
++	estimatedMemoryLimit uint64
+ 
+ 	// Underlying data provider.
+ 	queryable storage.Queryable
+@@ -640,12 +641,13 @@
+ 		LookbackDelta: lookbackDelta,
+ 	}
+ 	qry := &query{
+-		q:           qs,
+-		stmt:        es,
+-		ng:          ng,
+-		stats:       stats.NewQueryTimers(),
+-		sampleStats: stats.NewQuerySamples(ng.enablePerStepStats && opts.EnablePerStepStats()),
+-		queryable:   q,
++		q:                    qs,
++		stmt:                 es,
++		ng:                   ng,
++		stats:                stats.NewQueryTimers(),
++		sampleStats:          stats.NewQuerySamples(ng.enablePerStepStats && opts.EnablePerStepStats()),
++		queryable:            q,
++		estimatedMemoryLimit: estimatedMemoryLimit(opts),
+ 	}
+ 	return &es.Expr, qry
+ }
+@@ -840,6 +842,10 @@
+ 	// w.r.t. the start time since only 1 evaluation will be done on them.
+ 	setOffsetForAtModifier(timeMilliseconds(s.Start), s.Expr)
+ 	evalSpanTimer, ctxInnerEval := query.stats.GetSpanTimer(ctx, stats.InnerEvalTime, ng.metrics.queryInnerEval, ng.metrics.queryInnerEvalHistogram)
++	var memory *estimatedMemory
++	if query.strictCompatibility {
++		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
++	}
+ 	// Instant evaluation. This is executed as a range evaluation with one step.
+ 	if s.Start.Equal(s.End) && s.Interval == 0 {
+ 		start := timeMilliseconds(s.Start)
+@@ -848,6 +854,7 @@
+ 			endTimestamp:             start,
+ 			interval:                 1,
+ 			maxSamples:               ng.maxSamplesPerQuery,
++			memory:                   memory,
+ 			logger:                   ng.logger,
+ 			lookbackDelta:            s.LookbackDelta,
+ 			samplesStats:             query.sampleStats,
+@@ -923,6 +930,7 @@
+ 		endTimestamp:             timeMilliseconds(s.End),
+ 		interval:                 durationMilliseconds(s.Interval),
+ 		maxSamples:               ng.maxSamplesPerQuery,
++		memory:                   memory,
+ 		logger:                   ng.logger,
+ 		lookbackDelta:            s.LookbackDelta,
+ 		samplesStats:             query.sampleStats,
+@@ -1417,6 +1425,7 @@
+ 	querier                  storage.Querier
+ 	strictCompatibility      bool
+ 	mqeMetadata              *mqeMetadataState
++	memory                   *estimatedMemory
+ }
+ 
+ type mqeMetadataState struct {
+@@ -1463,7 +1472,13 @@
+ func (ev *evaluator) Eval(ctx context.Context, expr parser.Expr) (v parser.Value, ws annotations.Annotations, err error) {
+ 	defer ev.recover(expr, &ws, &err)
+ 
++	if m := ev.memory; m != nil && m.literalBinary != nil {
++		m.slice(ev.numSteps(), memoryFloatPoint)
++	}
+ 	v, ws = ev.eval(ctx, expr)
++	if m := ev.memory; m != nil && !m.modeled() && m.instant && expr.Type() == parser.ValueTypeVector {
++		m.slice(len(v.(Matrix)), memoryVectorSample)
++	}
+ 	if ev.enableDelayedNameRemoval {
+ 		v = ev.cleanupMetricLabels(v)
+ 	}
+@@ -2123,7 +2138,7 @@
+ 			matrixStart := dataTS - lb
+ 			matrixEnd := dataTS + lb
+ 
+-			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil, nil)
++			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, floats, hists, nil, nil, nil)
+ 			if len(floats) == 0 && len(hists) == 0 {
+ 				continue
+ 			}
+@@ -2210,14 +2225,15 @@
+ // For every storage.Series iterator in series, the method iterates in ev.interval sized steps from ev.startTimestamp until and including ev.endTimestamp,
+ // collecting every corresponding sample (obtained via ev.vectorSelectorSingle) into a Series.
+ // All of the generated Series are collected into a Matrix, that gets returned.
+-func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, offset time.Duration, recordOrigT bool) Matrix {
++func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, offset time.Duration, recordOrigT bool, memory *memorySeries) Matrix {
+ 	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
+ 
+ 	mat := make(Matrix, 0, len(series))
+ 	var prevSS *Series
+ 	it := storage.NewMemoizedEmptyIterator(durationMilliseconds(ev.lookbackDelta))
+ 	var chkIter chunkenc.Iterator
+-	for _, s := range series {
++	for i, s := range series {
++		var estimated memorySeriesPoints
+ 		if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 			ev.error(err)
+ 		}
+@@ -2243,6 +2259,9 @@
+ 					ev.error(ErrTooManySamples(env))
+ 				}
+ 				if ss.Floats == nil {
++					if memory != nil {
++						estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
++					}
+ 					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+ 				}
+ 				if recordOrigT {
+@@ -2266,12 +2285,18 @@
+ 					ev.error(ErrTooManySamples(env))
+ 				}
+ 				if ss.Histograms == nil {
++					if memory != nil {
++						estimated.histograms = memory.slice(numSteps-step, memoryHistogramPoint)
++					}
+ 					ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
+ 				}
+ 				ss.Histograms = append(ss.Histograms, point)
+ 			}
+ 		}
+ 
++		if memory != nil {
++			memory.finish(i, ss, ev, estimated)
++		}
+ 		if len(ss.Floats)+len(ss.Histograms) > 0 {
+ 			mat = append(mat, ss)
+ 			prevSS = &mat[len(mat)-1]
+@@ -2326,6 +2351,9 @@
+ 	// attribute each subquery iteration to a parent step and drop iterations
+ 	// that fall in gaps between parent windows. The arrays don't escape this
+ 	// call.
++	if ev.memory != nil && subqStart <= subqEnd {
++		ev.memory.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
++	}
+ 	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
+ 	newEv := &evaluator{
+ 		startTimestamp:           subqStart,
+@@ -2345,6 +2373,7 @@
+ 		disableRangeFastPaths:    ev.disableRangeFastPaths,
+ 		inSubquery:               true,
+ 		mqeMetadata:              ev.mqeMetadata,
++		memory:                   ev.memory,
+ 	}
+ 
+ 	if subqStart != ev.startTimestamp {
+@@ -2430,6 +2459,19 @@
+ 
+ // eval evaluates the given expression as the given AST expression node requires.
+ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
++	m := ev.memory
++	if m == nil || m.modeled() {
++		return ev.evalExpression(ctx, expr)
++	}
++	base := m.used
++	value, warnings := ev.evalExpression(ctx, expr)
++	if mat, ok := value.(Matrix); ok {
++		m.matrixResult(ev, expr, mat, base)
++	}
++	return value, warnings
++}
++
++func (ev *evaluator) evalExpression(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+ 	if !ev.strictCompatibility {
+ 		return ev.evalNode(ctx, expr)
+ 	}
+@@ -2625,7 +2667,10 @@
+ 		fp, ws := newFParams(ctx, ev, e.Param)
+ 		warnings.Merge(ws)
+ 		// Now fetch the data to be aggregated.
+-		sum := ev.planRangeSum(e)
++		var sum *rangeSum
++		if ev.memory == nil {
++			sum = ev.planRangeSum(e)
++		}
+ 		ev.rangeSum = sum
+ 		val, ws := ev.eval(ctx, e.Expr)
+ 		ev.rangeSum = nil
+@@ -2757,8 +2802,13 @@
+ 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
+ 		}
+ 		sum := ev.prepareRangeSum(ctx, e, selVS.Series, numSteps)
+-		reuseOutput := ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
++		reuseOutput := ev.memory == nil && ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
+ 		var outputFloats []FPoint
++		var memory *memorySeries
++		if ev.memory != nil && !matrixFromSubquery && len(e.Args) == 1 && e.Func.Name != "absent_over_time" && meterRangeSelector(sel) {
++			memory = ev.startMemorySeries(selVS.Series, nil, sel, e)
++		}
++		window := newMemoryWindow(memory)
+ 		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
+ 		offset := durationMilliseconds(selVS.Offset)
+ 		selRange := durationMilliseconds(sel.Range)
+@@ -2819,6 +2869,7 @@
+ 		dropName := (e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time")
+ 		vectorVals := make([]Vector, len(e.Args)-1)
+ 		for i, s := range selVS.Series {
++			var estimated memorySeriesPoints
+ 			if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 				ev.error(err)
+ 			}
+@@ -2888,7 +2939,7 @@
+ 						mint -= durationMilliseconds(ev.lookbackDelta)
+ 						maxt += durationMilliseconds(ev.lookbackDelta)
+ 					}
+-					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow)
++					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
+ 				}
+ 				if len(floats)+len(histograms) == 0 {
+ 					continue
+@@ -2939,12 +2990,18 @@
+ 							outputFloats = append(outputFloats, FPoint{F: outVec[0].F, T: ts})
+ 						default:
+ 							if ss.Floats == nil {
++								if memory != nil {
++									estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
++								}
+ 								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+ 							}
+ 							ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
+ 						}
+ 					} else {
+ 						if ss.Histograms == nil {
++							if memory != nil {
++								estimated.histograms = memory.slice(numSteps-step, memoryHistogramPoint)
++							}
+ 							ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
+ 						}
+ 						ss.Histograms = append(ss.Histograms, HPoint{H: outVec[0].H, T: ts})
+@@ -2952,6 +3009,9 @@
+ 				}
+ 				// Only buffer stepRange milliseconds from the second step on.
+ 				it.ReduceDelta(stepRange)
++			}
++			if memory != nil {
++				memory.finish(i, ss, ev, estimated)
+ 			}
+ 			histSamples := totalHPointSize(ss.Histograms)
+ 
+@@ -2995,6 +3055,9 @@
+ 		ev.currentSamples -= len(floats) + totalHPointSize(histograms)
+ 		putFPointSlice(floats, ev.strictCompatibility)
+ 		putMatrixSelectorHPointSlice(histograms)
++		if window != nil {
++			window.close()
++		}
+ 
+ 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
+ 		// contains multiple series. The following code will create a new series
+@@ -3151,7 +3214,8 @@
+ 			ws.Merge(smoothAnnos)
+ 			return mat, ws
+ 		}
+-		mat := ev.evalSeries(ctx, e.Series, e.Offset, false)
++		memory := ev.startMemorySeries(e.Series, e, nil, nil)
++		mat := ev.evalSeries(ctx, e.Series, e.Offset, false, memory)
+ 		return mat, ws
+ 
+ 	case *parser.MatrixSelector:
+@@ -3188,6 +3252,7 @@
+ 			strictCompatibility:      ev.strictCompatibility,
+ 			disableRangeFastPaths:    ev.disableRangeFastPaths,
+ 			mqeMetadata:              ev.mqeMetadata,
++			memory:                   ev.memory,
+ 		}
+ 		res, ws := newEv.eval(ctx, e.Expr)
+ 		ev.currentSamples = newEv.currentSamples
+@@ -3482,6 +3547,8 @@
+ 
+ 	var chkIter chunkenc.Iterator
+ 	series := vs.Series
++	memory := ev.startMemorySeries(series, nil, node, nil)
++	window := newMemoryWindow(memory)
+ 	for i, s := range series {
+ 		if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 			ev.error(err)
+@@ -3492,7 +3559,7 @@
+ 			Metric: series[i].Labels(),
+ 		}
+ 
+-		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil, nil)
++		ss.Floats, ss.Histograms, _ = ev.matrixIterSlice(it, mint, maxt, nil, nil, nil, nil, window)
+ 		switch {
+ 		case vs.Anchored:
+ 			if ss.Histograms != nil {
+@@ -3504,6 +3571,10 @@
+ 				ev.errorf("smoothed modifier is not supported with histograms")
+ 			}
+ 			ss.Floats = extendFloats(ss.Floats, matrixMint, matrixMaxt, true)
++		}
++		if memory != nil {
++			memory.slice(len(ss.Floats), memoryFloatPoint)
++			memory.slice(len(ss.Histograms), memoryHistogramPoint)
+ 		}
+ 		totalSize := int64(len(ss.Floats)) + int64(totalHPointSize(ss.Histograms))
+ 		ev.samplesStats.IncrementSamplesAtTimestamp(ev.startTimestamp, totalSize)
+@@ -3515,6 +3586,9 @@
+ 			putFPointSlice(ss.Floats, ev.strictCompatibility)
+ 			putHPointSlice(ss.Histograms)
+ 		}
++	}
++	if window != nil {
++		window.close()
+ 	}
+ 	return matrix, ws
+ }
+@@ -3548,7 +3622,7 @@
+ // values returned by a previous call.
+ func (ev *evaluator) matrixIterSlice(
+ 	it *storage.BufferedSeriesIterator, mint, maxt int64,
+-	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, floatWindow *floatRangeWindow,
++	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, floatWindow *floatRangeWindow, window *memoryWindow,
+ ) ([]FPoint, []HPoint, *StartTimestamps) {
+ 	mintFloats, mintHistograms := mint, mint
+ 
+@@ -3652,6 +3726,9 @@
+ 			t := buf.AtT()
+ 			// Values in the buffer are guaranteed to be smaller than maxt.
+ 			if t > mintHistograms {
++				if window != nil {
++					window.grow(len(histograms)+1, true)
++				}
+ 				if histograms == nil {
+ 					histograms = getMatrixSelectorHPoints()
+ 				}
+@@ -3686,6 +3763,9 @@
+ 				if ev.currentSamples > ev.maxSamples {
+ 					ev.error(ErrTooManySamples(env))
+ 				}
++				if window != nil {
++					window.grow(len(floats)+1, false)
++				}
+ 				if floats == nil {
+ 					floats = ev.getFPointSlice(16)
+ 				}
+@@ -3701,6 +3781,9 @@
+ 	// The sought sample might also be in the range.
+ 	switch soughtValueType {
+ 	case chunkenc.ValFloatHistogram, chunkenc.ValHistogram:
++		if window != nil {
++			window.grow(len(histograms)+1, true)
++		}
+ 		if it.AtT() != maxt {
+ 			break
+ 		}
+@@ -3733,6 +3816,9 @@
+ 		}
+ 	case chunkenc.ValFloat:
+ 		t, f := it.At()
++		if window != nil && !value.IsStaleNaN(f) {
++			window.grow(len(floats)+1, false)
++		}
+ 		if t == maxt && !value.IsStaleNaN(f) {
+ 			ev.currentSamples++
+ 			if ev.currentSamples > ev.maxSamples {
+diff --git a/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go b/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go
+@@ -0,0 +1,510 @@
++package promql
++
++import (
++	"fmt"
++	"math/bits"
++
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/promql/parser"
++	"github.com/prometheus/prometheus/storage"
++)
++
++// ErrEstimatedMemoryLimit records the configured limit and the estimate at the
++// rejected allocation. The serving layer owns the public error message.
++type ErrEstimatedMemoryLimit struct {
++	Limit     uint64
++	Estimated uint64
++}
++
++func (e ErrEstimatedMemoryLimit) Error() string {
++	return fmt.Sprintf("estimated query memory limit exceeded (%d bytes)", e.Limit)
++}
++
++type estimatedMemoryOpts struct {
++	QueryOpts
++	limit uint64
++}
++
++// WithEstimatedMemoryLimit adds an estimated-memory budget to a query's options.
++// Zero disables the budget. The options can be reused across queries.
++func WithEstimatedMemoryLimit(opts QueryOpts, limit uint64) QueryOpts {
++	if limit == 0 {
++		return opts
++	}
++	if opts == nil {
++		opts = NewPrometheusQueryOpts(false, 0)
++	}
++	return estimatedMemoryOpts{QueryOpts: opts, limit: limit}
++}
++
++func estimatedMemoryLimit(opts QueryOpts) uint64 {
++	if o, ok := opts.(estimatedMemoryOpts); ok {
++		return o.limit
++	}
++	return 0
++}
++
++// These are MQE 3.0.1's charges on 64-bit hosts with packed string labels.
++// They describe its estimated memory, independently of our slice capacities.
++const (
++	memoryFloatPoint     = 16
++	memoryHistogramPoint = 16 + 288
++	memoryMetadata       = 24
++	memoryVectorSample   = 48
++)
++
++func memoryBucket(n int) uint64 {
++	if n == 0 {
++		return 0
++	}
++	return uint64(1) << bits.Len(uint(n-1))
++}
++
++func memoryLabels(ls labels.Labels) uint64 {
++	// ByteSize is the packed representation in the default build. Preserve
++	// that estimate in builds using one of Prometheus' other label layouts.
++	if labels.ImplementationName == "stringlabels" {
++		return ls.ByteSize()
++	}
++	var bytes uint64
++	ls.Range(func(l labels.Label) {
++		bytes += memoryLabelString(l.Name) + memoryLabelString(l.Value)
++	})
++	return bytes
++}
++
++func memoryLabelString(s string) uint64 {
++	if len(s) < 255 {
++		return uint64(len(s)) + 1
++	}
++	return uint64(len(s)) + 4
++}
++
++type estimatedMemory struct {
++	limit, used uint64
++	instant     bool
++
++	// These root shapes can account in MQE's series order while the existing
++	// evaluator computes the values. Compound expressions use the lifetimes
++	// of the evaluator's materialized inputs.
++	selector      *parser.VectorSelector
++	window        *parser.MatrixSelector
++	rangeCall     *parser.Call
++	subquery      *parser.SubqueryExpr
++	literalBinary *parser.BinaryExpr
++	literal       float64
++	scalarLeft    bool
++	aggregation   *parser.AggregateExpr
++}
++
++func unwrapMemoryExpr(expr parser.Expr) parser.Expr {
++	for {
++		switch e := expr.(type) {
++		case *parser.ParenExpr:
++			expr = e.Expr
++		default:
++			return expr
++		}
++	}
++}
++
++func newEstimatedMemory(limit uint64, expr parser.Expr, instant bool) *estimatedMemory {
++	if limit == 0 {
++		return nil
++	}
++	m := &estimatedMemory{limit: limit, instant: instant}
++	switch e := unwrapMemoryExpr(expr).(type) {
++	case *parser.VectorSelector:
++		if !e.Smoothed {
++			m.selector = e
++		}
++	case *parser.MatrixSelector:
++		m.window = e
++	case *parser.SubqueryExpr:
++		if selector, ok := unwrapMemoryExpr(e.Expr).(*parser.VectorSelector); ok && selector.Timestamp == nil && !selector.Smoothed {
++			m.selector, m.subquery = selector, e
++		}
++	case *parser.AggregateExpr:
++		if e.Op == parser.SUM || e.Op == parser.COUNT || e.Op == parser.GROUP {
++			switch child := unwrapMemoryExpr(e.Expr).(type) {
++			case *parser.VectorSelector:
++				if child.Timestamp == nil && !child.Smoothed {
++					m.selector, m.aggregation = child, e
++				}
++			case *parser.Call:
++				if m.setRangeCall(child) {
++					m.aggregation = e
++				}
++			}
++		}
++	case *parser.BinaryExpr:
++		vector, scalar := unwrapMemoryExpr(e.LHS), unwrapMemoryExpr(e.RHS)
++		left := vector.Type() == parser.ValueTypeScalar
++		if left {
++			vector, scalar = scalar, vector
++		}
++		if sel, ok := vector.(*parser.VectorSelector); ok && sel.Timestamp == nil && !sel.Smoothed {
++			if literal, ok := scalar.(*parser.NumberLiteral); ok {
++				m.selector, m.literalBinary, m.literal, m.scalarLeft = sel, e, literal.Val, left
++			}
++		}
++	case *parser.Call:
++		m.setRangeCall(e)
++	}
++	return m
++}
++
++// These unary range functions need only the input window and the output
++// points. Other functions can have additional state.
++func (m *estimatedMemory) setRangeCall(e *parser.Call) bool {
++	switch e.Func.Name {
++	case "rate", "increase", "irate", "delta", "idelta", "sum_over_time", "avg_over_time",
++		"count_over_time", "present_over_time", "min_over_time", "max_over_time", "last_over_time", "resets":
++		if matrix, ok := unwrapMemoryExpr(e.Args[0]).(*parser.MatrixSelector); ok && meterRangeSelector(matrix) {
++			m.window, m.rangeCall = matrix, e
++			return true
++		}
++	}
++	return false
++}
++
++func meterRangeSelector(matrix *parser.MatrixSelector) bool {
++	sel := matrix.VectorSelector.(*parser.VectorSelector)
++	// A matrix synthesized from a subquery has no label matchers.
++	return len(sel.LabelMatchers) > 0 && !sel.Anchored && !sel.Smoothed
++}
++
++func (m *estimatedMemory) modeled() bool {
++	return m.selector != nil || m.window != nil
++}
++
++func (m *estimatedMemory) add(bytes uint64) uint64 {
++	if bytes > m.limit-m.used {
++		estimate, carry := bits.Add64(m.used, bytes, 0)
++		if carry != 0 {
++			estimate = ^uint64(0)
++		}
++		panic(ErrEstimatedMemoryLimit{Limit: m.limit, Estimated: estimate})
++	}
++	m.used += bytes
++	return bytes
++}
++
++func (m *estimatedMemory) release(bytes uint64) {
++	m.used -= bytes
++}
++
++func (m *estimatedMemory) slice(n int, unit uint64) uint64 {
++	// Check the multiplication without an overflowing intermediate value.
++	high, size := bits.Mul64(memoryBucket(n), unit)
++	if high != 0 {
++		panic(ErrEstimatedMemoryLimit{Limit: m.limit, Estimated: ^uint64(0)})
++	}
++	return m.add(size)
++}
++
++func (m *estimatedMemory) seriesMetadata(series []storage.Series) uint64 {
++	bytes := m.slice(len(series), memoryMetadata)
++	for _, s := range series {
++		bytes += m.add(memoryLabels(s.Labels()))
++	}
++	return bytes
++}
++
++func (m *estimatedMemory) matrixResult(ev *evaluator, expr parser.Expr, mat Matrix, base uint64) {
++	// Selectors and matrix functions account as they build the matrix.
++	// Parentheses and subqueries pass ownership of the child's result.
++	switch e := expr.(type) {
++	case *parser.ParenExpr, *parser.SubqueryExpr, *parser.MatrixSelector:
++		return
++	case *parser.VectorSelector:
++		if !e.Smoothed {
++			return
++		}
++	case *parser.Call:
++		if len(e.Args) == 1 && e.Func.Name != "absent_over_time" {
++			if ms, ok := unwrapMemoryExpr(e.Args[0]).(*parser.MatrixSelector); ok && meterRangeSelector(ms) {
++				return
++			}
++		}
++	case *parser.StepInvariantExpr:
++		if expr.Type() == parser.ValueTypeMatrix || ev.numSteps() == 1 {
++			return
++		}
++	case *parser.UnaryExpr:
++		m.used = base
++	}
++
++	before := m.used
++	_, repeats := expr.(*parser.StepInvariantExpr)
++	var metadata uint64
++	if expr.Type() != parser.ValueTypeScalar {
++		metadata = memoryBucket(len(mat)) * memoryMetadata
++		for _, s := range mat {
++			metadata += memoryLabels(s.Metric)
++		}
++		if !repeats {
++			m.add(metadata)
++		}
++	}
++	for _, s := range mat {
++		if len(s.Floats) > 0 {
++			m.slice(ev.memoryRemaining(s.Floats[0].T, len(s.Floats)), memoryFloatPoint)
++		}
++		if len(s.Histograms) > 0 {
++			m.slice(ev.memoryRemaining(s.Histograms[0].T, len(s.Histograms)), memoryHistogramPoint)
++		}
++	}
++	m.used = base + (m.used - before)
++	if repeats {
++		// The expanded points replace the single-step points. Metadata is reused.
++		m.add(metadata)
++	}
++}
++
++func (ev *evaluator) memoryRemaining(first int64, count int) int {
++	return max(count, int((ev.endTimestamp-first)/ev.interval)+1)
++}
++
++// memorySeries handles the ownership of a series' point slices. MQE frees
++// instant-vector points after copying to its result vector. A range query
++// retains the slices with the matrix result.
++type memorySeries struct {
++	*estimatedMemory
++	steps, count    int
++	rootVector      bool
++	vectorAllocated bool
++	groups          []*memoryGroup
++}
++
++func (ev *evaluator) startMemorySeries(series []storage.Series, selector *parser.VectorSelector, window *parser.MatrixSelector, call *parser.Call) *memorySeries {
++	m := ev.memory
++	if m == nil || ev.startTimestamp > ev.endTimestamp {
++		return nil
++	}
++	if m.modeled() && (m.selector != selector || m.window != window || m.rangeCall != call) {
++		return nil
++	}
++	sink := &memorySeries{estimatedMemory: m, steps: ev.numSteps(), count: len(series)}
++	metadata := m.seriesMetadata(series)
++	dropName := m.literalBinary != nil && (!m.literalBinary.Op.IsComparisonOperator() || m.literalBinary.ReturnBool) ||
++		call != nil && call.Func.Name != "last_over_time" && call.Func.Name != "first_over_time"
++	if dropName {
++		for _, s := range series {
++			ls := s.Labels()
++			if ls.Has(labels.MetricName) {
++				bytes := memoryLabelString(labels.MetricName) + memoryLabelString(ls.Get(labels.MetricName))
++				m.release(bytes)
++				metadata -= bytes
++			}
++		}
++	}
++	if m.aggregation != nil {
++		sink.startGroups(series, dropName)
++		m.release(metadata)
++	}
++
++	sink.rootVector = m.instant && (m.selector != nil && m.subquery == nil || m.rangeCall != nil)
++	return sink
++}
++
++type memorySeriesPoints struct {
++	floats, histograms uint64
++}
++
++func (s *memorySeries) finish(i int, series Series, ev *evaluator, points memorySeriesPoints) {
++	if s.aggregation != nil {
++		s.accumulateGroup(i, series, ev, points)
++		return
++	}
++	if s.subquery != nil {
++		s.slice(len(series.Floats), memoryFloatPoint)
++		s.slice(len(series.Histograms), memoryHistogramPoint)
++		s.release(points.floats + points.histograms)
++		return
++	}
++	if s.literalBinary != nil {
++		points = s.binaryOutput(series, points)
++	}
++	if s.rootVector {
++		if points.floats+points.histograms != 0 {
++			s.resultVector()
++		}
++		s.release(points.floats + points.histograms)
++	}
++}
++
++// Scalar operations can reuse a homogeneous series' points. Mixed series
++// need new output slices before returning their input slices.
++func (s *memorySeries) binaryOutput(series Series, in memorySeriesPoints) memorySeriesPoints {
++	op := s.literalBinary.Op
++	floats := len(series.Floats) > 0
++	if floats && op.IsComparisonOperator() && !s.literalBinary.ReturnBool {
++		floats = false
++		for _, p := range series.Floats {
++			lhs, rhs := p.F, s.literal
++			if s.scalarLeft {
++				lhs, rhs = rhs, lhs
++			}
++			_, _, keep, _, _ := vectorElemBinop(op, lhs, rhs, nil, nil, s.literalBinary.PositionRange(), true)
++			if keep {
++				floats = true
++				break
++			}
++		}
++	}
++	histograms := len(series.Histograms) > 0 && (op == parser.MUL || op == parser.DIV && !s.scalarLeft)
++	var out memorySeriesPoints
++	if in.floats != 0 && in.histograms != 0 {
++		count := len(series.Floats) + len(series.Histograms)
++		if floats {
++			out.floats = s.slice(count, memoryFloatPoint)
++		}
++		if histograms {
++			out.histograms = s.slice(count, memoryHistogramPoint)
++		}
++		s.release(in.floats + in.histograms)
++		return out
++	}
++	if floats {
++		out.floats = in.floats
++	}
++	if histograms {
++		out.histograms = in.histograms
++	}
++	s.release(in.floats + in.histograms - out.floats - out.histograms)
++	return out
++}
++
++func (s *memorySeries) resultVector() {
++	if !s.vectorAllocated {
++		s.slice(s.count, memoryVectorSample)
++		s.vectorAllocated = true
++	}
++}
++
++type memoryGroup struct {
++	last               int
++	state              uint64
++	floats, histograms []uint64
++}
++
++func (s *memorySeries) startGroups(series []storage.Series, dropName bool) {
++	groups := make(map[string]*memoryGroup)
++	s.groups = make([]*memoryGroup, len(series))
++	a := s.aggregation
++	enh := &EvalNodeHelper{}
++	for i, entry := range series {
++		ls := entry.Labels()
++		if dropName {
++			ls = ls.DropMetricName()
++		}
++		ls = generateGroupingLabels(enh, ls, a.Without, a.Grouping)
++		key := string(ls.Bytes(nil))
++		g := groups[key]
++		if g == nil {
++			g = &memoryGroup{}
++			groups[key] = g
++			s.add(memoryLabels(ls))
++		}
++		g.last = i
++		s.groups[i] = g
++	}
++	s.count = len(groups)
++	s.slice(s.count, memoryMetadata)
++}
++
++func (s *memorySeries) accumulateGroup(i int, series Series, ev *evaluator, points memorySeriesPoints) {
++	g := s.groups[i]
++	words := (s.steps-1)/64 + 1
++	op := s.aggregation.Op
++	if op != parser.SUM {
++		if g.floats == nil && len(series.Floats)+len(series.Histograms) > 0 {
++			g.state += s.slice(s.steps, 8)
++			g.floats = make([]uint64, words)
++		}
++		for _, p := range series.Histograms {
++			markMemoryStep(g.floats, ev, p.T)
++		}
++	} else {
++		if g.floats == nil && len(series.Floats) > 0 {
++			g.state += s.slice(s.steps, 8)
++			g.state += s.slice(s.steps, 8)
++			g.state += s.slice(s.steps, 1)
++			g.floats = make([]uint64, words)
++		}
++		if g.histograms == nil && len(series.Histograms) > 0 {
++			g.state += s.slice(s.steps, 8)
++			g.histograms = make([]uint64, words)
++		}
++		for _, p := range series.Histograms {
++			markMemoryStep(g.histograms, ev, p.T)
++		}
++	}
++	for _, p := range series.Floats {
++		markMemoryStep(g.floats, ev, p.T)
++	}
++	s.release(points.floats + points.histograms)
++	if i != g.last {
++		return
++	}
++
++	var floats, histograms int
++	if g.floats != nil && g.histograms != nil {
++		for j := range g.floats {
++			// Sum omits steps that contain both sample types.
++			floats += bits.OnesCount64(g.floats[j] &^ g.histograms[j])
++			histograms += bits.OnesCount64(g.histograms[j] &^ g.floats[j])
++		}
++	} else {
++		for _, word := range g.floats {
++			floats += bits.OnesCount64(word)
++		}
++		for _, word := range g.histograms {
++			histograms += bits.OnesCount64(word)
++		}
++	}
++	out := s.slice(floats, memoryFloatPoint) + s.slice(histograms, memoryHistogramPoint)
++	s.release(g.state)
++	g.floats, g.histograms = nil, nil
++	if s.rootVector && out != 0 {
++		s.resultVector()
++		s.release(out)
++	}
++}
++
++func markMemoryStep(words []uint64, ev *evaluator, timestamp int64) {
++	step := (timestamp - ev.startTimestamp) / ev.interval
++	words[step/64] |= uint64(1) << (step % 64)
++}
++
++// A range selector reuses the same ring for successive windows and series.
++// Growth temporarily holds both the new buffer and the previous buffer.
++type memoryWindow struct {
++	*estimatedMemory
++	floatCap, histogramCap int
++}
++
++func newMemoryWindow(series *memorySeries) *memoryWindow {
++	if series == nil {
++		return nil
++	}
++	return &memoryWindow{estimatedMemory: series.estimatedMemory}
++}
++
++func (m *memoryWindow) grow(size int, histogram bool) {
++	capacity, unit := &m.floatCap, uint64(memoryFloatPoint)
++	if histogram {
++		capacity, unit = &m.histogramCap, memoryHistogramPoint
++	}
++	if size > *capacity {
++		newCap := int(memoryBucket(max(2, size)))
++		m.slice(newCap, unit)
++		m.release(uint64(*capacity) * unit)
++		*capacity = newCap
++	}
++}
++
++func (m *memoryWindow) close() {
++	m.release(uint64(m.floatCap)*memoryFloatPoint + uint64(m.histogramCap)*memoryHistogramPoint)
++}
+diff --git a/vendor/github.com/prometheus/prometheus/promql/info.go b/vendor/github.com/prometheus/prometheus/promql/info.go
+--- a/vendor/github.com/prometheus/prometheus/promql/info.go
++++ b/vendor/github.com/prometheus/prometheus/promql/info.go
+@@ -228,7 +228,7 @@
+ 		return nil, ws, err
+ 	}
+ 
+-	infoMat := ev.evalSeries(ctx, infoSeries, 0, true)
++	infoMat := ev.evalSeries(ctx, infoSeries, 0, true, nil)
+ 	return infoMat, ws, nil
+ }
+ 

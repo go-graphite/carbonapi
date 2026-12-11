@@ -539,6 +539,7 @@ before merging or serializing it.
 | `prometheus.query_timeout` | Deadline for a query, including all range splits. A direct caller can request a shorter deadline. | `2m` |
 | `prometheus.max_fetched_series_per_query` | Maximum distinct series returned by an upstream selector across all configured stores. | No additional ceiling. |
 | `prometheus.max_samples_per_query` | Sample ceiling for one engine evaluation. | 50,000,000 |
+| `prometheus.max_estimated_memory_consumption_per_query` | Estimated memory ceiling in bytes for one strict engine evaluation. | 0 (disabled) |
 | `prometheus.max_points_per_query` | Maximum evaluation points per range series, in addition to the API's resolution guard. | No additional ceiling. |
 | `prometheus.max_query_length` | Maximum requested range or selector time span. | No additional ceiling. |
 | `prometheus.max_total_query_length` | Maximum time span before splitting. | No additional ceiling. |
@@ -562,6 +563,15 @@ Strict mode uses the serial evaluator. Expressions outside the compatibility
 profile, such as histogram trim operators and extended range selectors, keep
 ordinary Prometheus evaluation. Parser feature gates still apply in all modes.
 
+A positive `prometheus.max_estimated_memory_consumption_per_query` makes strict
+evaluations return HTTP 422 when an estimated allocation exceeds the byte
+ceiling. Each instant query or admitted range partition starts with a fresh
+budget. The estimate models evaluation buffers for selectors, range windows,
+scalar operations, and basic aggregations. Mimir can also charge its streamed
+storage chunks. CarbonAPI receives decoded samples, so that part of Mimir's
+estimate can differ at the same cap. The sample ceiling is independent.
+Queries that select the stock evaluator, including strict-mode fallbacks,
+follow the stock evaluator's limits.
 
 Strict evaluation also preserves selector matcher order and applies Mimir's
 pre-evaluation rules for vector matching, series conflicts, and annotation
