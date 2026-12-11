@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
@@ -238,7 +239,7 @@ func metricMetadata(m prompb.MetricMetadata) apiMetadata {
 	return apiMetadata{Type: typ, Help: m.Help, Unit: m.Unit}
 }
 
-func (a *API) metadata(w http.ResponseWriter, r *http.Request) {
+func (a *API) metadata(w http.ResponseWriter, r *http.Request, frontend bool) {
 	tenant, ok := a.parseQueryForm(w, r)
 	if !ok {
 		return
@@ -253,7 +254,13 @@ func (a *API) metadata(w http.ResponseWriter, r *http.Request) {
 		if s := r.FormValue(param.name); s != "" {
 			n, err := strconv.ParseInt(s, 10, 32)
 			if err != nil {
-				writeError(w, http.StatusBadRequest, "", errors.New(param.name+" must be a number"))
+				contentType := "application/json"
+				// With identity encoding the direct querier commits the
+				// error status before setting the JSON content type.
+				if !frontend && gzipMinimum(strings.Join(r.Header.Values("Accept-Encoding"), ",")) == 0 {
+					contentType = "text/plain; charset=utf-8"
+				}
+				writeErrorWithContentType(w, http.StatusBadRequest, "", errors.New(param.name+" must be a number"), contentType)
 				return
 			}
 			*param.value = int32(n)

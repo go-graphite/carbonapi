@@ -15,8 +15,12 @@ func (a *API) RegisterQueries(mux *http.ServeMux, prefix string) {
 	frontend := prefix + "/prometheus/api/v1/"
 	mux.HandleFunc(direct+"read", func(w http.ResponseWriter, r *http.Request) { a.read(w, r, false) })
 	mux.HandleFunc(frontend+"read", func(w http.ResponseWriter, r *http.Request) { a.read(w, r, true) })
-	mux.HandleFunc(direct+"metadata", querierHTTP(a.metadata, querierPolicy{getOnly: true}))
-	mux.HandleFunc(frontend+"metadata", frontendHTTP(a.metadata, true))
+	mux.HandleFunc(direct+"metadata", querierHTTP(func(w http.ResponseWriter, r *http.Request) {
+		a.metadata(w, r, false)
+	}, querierPolicy{getOnly: true}))
+	mux.HandleFunc(frontend+"metadata", frontendHTTP(func(w http.ResponseWriter, r *http.Request) {
+		a.metadata(w, r, true)
+	}, true))
 	mux.HandleFunc(direct+"query_exemplars", querierHTTP(a.queryExemplars, querierPolicy{}))
 	mux.HandleFunc(frontend+"query_exemplars", querierHTTP(a.queryExemplars, querierPolicy{frontend: true}))
 	mux.HandleFunc(direct+"query", querierHTTP(a.Query, querierPolicy{}))

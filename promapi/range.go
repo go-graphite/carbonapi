@@ -22,7 +22,7 @@ func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) 
 }
 
 func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant string, frontend bool) {
-	limit, ok := queryResultLimit(w, r, frontend)
+	limit, ok := queryResultLimits.read(w, r, frontend)
 	if !ok {
 		return
 	}
