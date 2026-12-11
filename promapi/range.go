@@ -64,12 +64,16 @@ func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant strin
 		return
 	}
 	defer release()
-	result := a.splitRange(ctx, q, opts, expression, stmt, frontend)
+	format := negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ","))
+	cache := a.resultsCache != nil && a.limits.MaxEstimatedMemoryConsumptionPerQuery == 0 &&
+		format != queryUnsupported && limit == 0 && (frontend || r.Form.Get("timeout") == "") &&
+		!queryCacheDisabled(r) && cacheableRangeExpression(stmt.Expr)
+	result := a.splitRange(ctx, q, opts, expression, stmt, frontend, cache)
 	split := result != nil
 	if !split {
-		result = query.Exec(ctx)
+		result = a.evalRangeExtent(ctx, q, query, expression, cache, frontend)
 	}
-	a.writeQueryResult(w, result, expression, limit, negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ",")), frontend, frontend && !split, strictAnnotationExpr(query))
+	a.writeQueryResult(w, result, expression, limit, format, frontend, frontend && !split, strictAnnotationExpr(query))
 }
 
 func rangeParams(form url.Values, frontend bool) (time.Time, time.Time, time.Duration, error) {

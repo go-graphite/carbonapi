@@ -61,6 +61,11 @@ func TestPrometheusConfig(t *testing.T) {
   parse_cache:
     max_entries: 128
     max_bytes: 1048576
+  results_cache:
+    max_size_bytes: 268435456
+    freshness: 10m
+    ttl: 30m
+    min_points: 10
 `)
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
@@ -80,6 +85,9 @@ func TestPrometheusConfig(t *testing.T) {
 			},
 			Coalesce:   promapi.CoalesceOptions{MaxInflight: 16, MaxResponseBytes: 65536},
 			ParseCache: promapi.ParseCacheOptions{MaxEntries: 128, MaxBytes: 1048576},
+			ResultsCache: promapi.ResultsCacheOptions{
+				MaxSizeBytes: 268435456, Freshness: 10 * time.Minute, TTL: 30 * time.Minute, MinPoints: 10,
+			},
 		},
 	}
 	if !reflect.DeepEqual(Config.Prometheus, want) {
@@ -190,6 +198,7 @@ func TestPrometheusFrontendBudgetValidation(t *testing.T) {
 		"unknown engine":                {Engine: "unknown"},
 		"missing coalescing byte cap":   {Coalesce: promapi.CoalesceOptions{MaxInflight: 1}},
 		"missing parse cache entry cap": {ParseCache: promapi.ParseCacheOptions{MaxBytes: 1}},
+		"negative results cache size":   {ResultsCache: promapi.ResultsCacheOptions{MaxSizeBytes: -1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg.Frontend = opt

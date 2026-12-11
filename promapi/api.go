@@ -39,14 +39,17 @@ type API struct {
 	admission     *queryAdmission
 	coalescer     *queryCoalescer
 	parser        parser.Parser
+	resultsCache  *resultsCache
+	engineMode    string
 }
 
 // FrontendOptions controls optional scheduling and reuse across Prometheus
 // requests. The zero value leaves scheduling and reuse disabled and evaluates ranges serially.
 type FrontendOptions struct {
-	Admission  AdmissionOptions  `mapstructure:"admission"`
-	Coalesce   CoalesceOptions   `mapstructure:"coalesce"`
-	ParseCache ParseCacheOptions `mapstructure:"parse_cache"`
+	Admission    AdmissionOptions    `mapstructure:"admission"`
+	Coalesce     CoalesceOptions     `mapstructure:"coalesce"`
+	ParseCache   ParseCacheOptions   `mapstructure:"parse_cache"`
+	ResultsCache ResultsCacheOptions `mapstructure:"results_cache"`
 	// Engine selects serial Prometheus, parallel ranges, or strict compatibility.
 	Engine string `mapstructure:"engine"`
 }
@@ -63,7 +66,10 @@ func (o FrontendOptions) Validate() error {
 	if err := o.Coalesce.Validate(); err != nil {
 		return err
 	}
-	return o.ParseCache.Validate()
+	if err := o.ParseCache.Validate(); err != nil {
+		return err
+	}
+	return o.ResultsCache.Validate()
 }
 
 // New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
@@ -128,6 +134,7 @@ func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer
 	return &API{
 		engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery, limits: limits,
 		admission: newQueryAdmission(frontend.Admission), coalescer: newQueryCoalescer(frontend.Coalesce), parser: p,
+		resultsCache: newResultsCache(frontend.ResultsCache), engineMode: frontend.Engine,
 	}, nil
 }
 

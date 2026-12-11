@@ -632,6 +632,40 @@ prometheus:
   applies before parsing on both query mounts, including format and exemplar
   expressions. Zero disables that input ceiling.
 
+### Prometheus range results cache
+
+Set a positive `prometheus.results_cache.max_size_bytes` to enable range result
+reuse. A zero budget disables the cache. For example, add this block under
+`prometheus` alongside the configured backends and allowed tenants.
+
+```yaml
+results_cache:
+  max_size_bytes: 268435456
+  freshness: 10m
+  ttl: 1h
+  min_points: 30
+```
+
+The cache holds complete evaluations for identical time extents. It uses the
+exact query, tenant, time bounds, step, lookback, split mode, evaluator settings
+and limits. Requests that share a complete split can reuse it on the same step
+grid. Every accepted split still pays its original input and output sample cost.
+Each response uses the caller's normal JSON or protobuf encoding.
+
+Every Select in a cached evaluation must supply a version. The query extent and
+its Selects must end outside the freshness window. An error, warning or info
+annotation makes the evaluation uncacheable. Estimated-memory limits, explicit
+direct query timeouts or result limits, and `Cache-Control: no-store` bypass the
+cache. Backends without read versions continue serving ordinary Selects.
+
+Before reuse, CarbonAPI asks each participating backend to validate the recorded
+Select bounds, matchers and versions. All must return HTTP 204 within 250 ms.
+A stale version, changed backend limit, restart or failed validation causes
+ordinary evaluation. The cache evicts least recently used entries to stay within
+the estimated byte budget and removes idle entries on access. An individual
+entry can use up to one quarter of the byte budget. When expvar is enabled,
+`prometheus_results_cache` exposes hit, miss and eviction counts.
+
 ### Prometheus discovery and tenant stats
 
 With `prometheus.enabled: true`, these routes use the same configured prefix,
