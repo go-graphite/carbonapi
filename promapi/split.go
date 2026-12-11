@@ -86,7 +86,7 @@ func (b *rangeSplitBudget) use(samples int) bool {
 }
 
 // splitRange returns nil when the original query must be evaluated whole.
-func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts, expression string, stmt *parser.EvalStmt, frontend bool) *promql.Result {
+func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts, expression string, stmt *parser.EvalStmt, frontend, cache bool) *promql.Result {
 	if a.splitInterval == 0 || stmt.Start.Nanosecond()%int(time.Millisecond) != 0 || stmt.End.Nanosecond()%int(time.Millisecond) != 0 {
 		return nil
 	}
@@ -107,7 +107,7 @@ func (a *API) splitRange(ctx context.Context, q queryable, opts promql.QueryOpts
 		if err != nil {
 			return nil
 		}
-		result := query.Exec(ctx)
+		result := a.evalRangeExtent(ctx, q, query, expression, cache, frontend)
 		if result.Err != nil || len(result.Warnings) != 0 {
 			query.Close()
 			if result.Err == nil || errors.Is(result.Err, errUnsafeRangeSplit) {

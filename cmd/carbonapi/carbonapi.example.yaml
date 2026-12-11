@@ -307,3 +307,11 @@ logger:
       file: "carbonapi.log"
       level: "info"
       encoding: "json"
+
+# For enabled Prometheus range queries, place this under prometheus to enable
+# validated result reuse. A zero byte budget leaves the cache disabled.
+#   results_cache:
+#     max_size_bytes: 268435456
+#     freshness: 10m
+#     ttl: 1h
+#     min_points: 30

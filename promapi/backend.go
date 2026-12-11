@@ -19,6 +19,7 @@ type backend struct {
 	url          string
 	client       *http.Client
 	capabilities *atomic.Uint32
+	cacheIndex   int
 }
 
 func selectBackends(urls []string, groups []types.BackendServer) ([]backend, error) {
@@ -50,7 +51,7 @@ func selectBackends(urls []string, groups []types.BackendServer) ([]backend, err
 		if client == nil {
 			return nil, fmt.Errorf("prometheus backend %q matches multiple upstreams", base)
 		}
-		backends = append(backends, backend{url: base, client: client, capabilities: new(atomic.Uint32)})
+		backends = append(backends, backend{url: base, client: client, capabilities: new(atomic.Uint32), cacheIndex: len(backends)})
 	}
 	return backends, nil
 }
@@ -173,7 +174,7 @@ func (b backend) readSelect(ctx context.Context, path string, req promwire.Selec
 	return b.readSelectWithCapabilities(ctx, path, req, read, 0, 0, nil)
 }
 
-func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn, required selectCapabilities, inspect func(http.Header) error) error {
+func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn, required selectCapabilities, inspect func(http.Header) error) (readErr error) {
 	body := promwire.EncodeSelectRequest(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url+"/prom/v1/"+path, bytes.NewReader(body))
 	if err != nil {
@@ -195,6 +196,20 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	// Let the transport retry a stale reused connection before it receives a
 	// response. A nil header value marks the read as idempotent on this side.
 	r.Header["Idempotency-Key"] = nil
+	reads, _ := ctx.Value(cacheReadContextKey{}).(*cacheReadCollector)
+	var version string
+	if reads != nil && path == selectPath {
+		versioned := req.End <= reads.through
+		if versioned {
+			r.Header.Set(cacheReadHeader, reads.mode)
+		}
+		defer func() {
+			if readErr != nil {
+				version = ""
+			}
+			reads.record(b.cacheIndex, req, version)
+		}()
+	}
 	resp, err := b.client.Do(r)
 	if err != nil {
 		return err
@@ -232,6 +247,11 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	if inspect != nil {
 		if err := inspect(resp.Header); err != nil {
 			return err
+		}
+	}
+	if r.Header.Get(cacheReadHeader) != "" {
+		if versions := resp.Header.Values(cacheVersionHeader); len(versions) == 1 {
+			version = versions[0]
 		}
 	}
 	return read(resp.Body)

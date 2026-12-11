@@ -37,12 +37,8 @@ func queryCoalesceKey(r *http.Request, tenant string, frontend, ranged bool) (co
 	if !ranged && r.Form.Get("time") == "" {
 		return key, false
 	}
-	for _, value := range r.Header.Values("Cache-Control") {
-		for directive := range strings.SplitSeq(value, ",") {
-			if strings.EqualFold(strings.TrimSpace(directive), "no-store") {
-				return key, false
-			}
-		}
+	if queryCacheDisabled(r) {
+		return key, false
 	}
 	keys := slices.Sorted(maps.Keys(r.Form))
 	form := make([]byte, 0, len(r.Form.Get("query"))+128)
@@ -60,6 +56,17 @@ func queryCoalesceKey(r *http.Request, tenant string, frontend, ranged bool) (co
 	// applied by each caller's HTTP middleware after sharing.
 	key.accept = strings.Join(r.Header.Values("Accept"), ",")
 	return key, true
+}
+
+func queryCacheDisabled(r *http.Request) bool {
+	for _, value := range r.Header.Values("Cache-Control") {
+		for directive := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-store") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func appendCoalescePart(b []byte, s string) []byte {
