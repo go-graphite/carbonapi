@@ -1,0 +1,125 @@
+[
+  {
+    "name": "vector",
+    "method": "GET",
+    "params": {
+      "query": "demo_temperature_celsius",
+      "time": "1000.120"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_temperature_celsius\",\"room\":\"east\"},\"value\":[1000.120,\"12.5\"]},{\"metric\":{\"__name__\":\"demo_temperature_celsius\",\"room\":\"west\"},\"value\":[1000.120,\"8\"]}]}}"
+  },
+  {
+    "name": "matrix",
+    "method": "GET",
+    "params": {
+      "query": "demo_temperature_celsius[1s]",
+      "time": "1000.120"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"__name__\":\"demo_temperature_celsius\",\"room\":\"east\"},\"values\":[[1000.010,\"10\"],[1000.100,\"12.5\"]]},{\"metric\":{\"__name__\":\"demo_temperature_celsius\",\"room\":\"west\"},\"values\":[[1000.100,\"8\"]]}]}}"
+  },
+  {
+    "name": "empty vector",
+    "method": "GET",
+    "params": {
+      "query": "nonexistent_metric",
+      "time": "1000.120"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}"
+  },
+  {
+    "name": "small vector float",
+    "method": "GET",
+    "params": {
+      "query": "vector(1e-8)",
+      "time": "-1.120"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[-1.120,\"1e-08\"]}]}}"
+  },
+  {
+    "name": "scalar",
+    "method": "POST",
+    "params": {
+      "query": "1 + 2",
+      "time": "1970-01-01T01:16:40.120+01:00"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"scalar\",\"result\":[1000.12,\"3\"]}}"
+  },
+  {
+    "name": "string",
+    "method": "GET",
+    "params": {
+      "query": "\"a<b\"",
+      "time": "1000.120"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"string\",\"result\":[1000.12,\"a\\u003cb\"]}}"
+  },
+  {
+    "name": "bad_data query",
+    "method": "GET",
+    "params": {
+      "query": "sum(",
+      "time": "1000.120"
+    },
+    "status": 400,
+    "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"query\\\": 1:5: parse error: unclosed left parenthesis\"}"
+  },
+  {
+    "name": "bad_data time",
+    "method": "GET",
+    "params": {
+      "query": "1",
+      "time": "yesterday"
+    },
+    "status": 400,
+    "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"time\\\": invalid time value for 'time': cannot parse \\\"yesterday\\\" to a valid timestamp\"}"
+  },
+  {
+    "name": "bad_data timeout",
+    "method": "POST",
+    "params": {
+      "query": "1",
+      "timeout": "soon"
+    },
+    "status": 400,
+    "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"timeout\\\": cannot parse \\\"soon\\\" to a valid duration\"}"
+  },
+  {
+    "name": "expired before preparation",
+    "method": "GET",
+    "params": {
+      "query": "1",
+      "time": "1000.120",
+      "timeout": "0s"
+    },
+    "status": 400,
+    "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"query\\\": context deadline exceeded\"}"
+  },
+  {
+    "name": "timeout during evaluation",
+    "method": "GET",
+    "params": {
+      "query": "sum_over_time(vector(1)[1h:1ms])",
+      "time": "1000.120",
+      "timeout": "40ms"
+    },
+    "status": 503,
+    "body": "{\"status\":\"error\",\"errorType\":\"timeout\",\"error\":\"query timed out in expression evaluation\"}"
+  },
+  {
+    "name": "limit",
+    "method": "GET",
+    "params": {
+      "query": "demo_temperature_celsius",
+      "time": "1000.120",
+      "limit": "1"
+    },
+    "status": 200,
+    "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_temperature_celsius\",\"room\":\"east\"},\"value\":[1000.120,\"12.5\"]}]},\"warnings\":[\"results truncated due to limit\"]}"
+  }
+]

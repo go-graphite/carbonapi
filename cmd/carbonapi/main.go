@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gorilla/handlers"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
 
@@ -73,7 +72,8 @@ func main() {
 		dns.UseDNSCache(config.Config.CachingDNSRefreshTime)
 	}
 
-	if err := config.Config.SetZipper(newZipper(carbonapiHttp.ZipperStats, &config.Config.Upstreams, config.Config.IgnoreClientTimeout, zapwriter.Logger("zipper"))); err != nil {
+	z := newZipper(carbonapiHttp.ZipperStats, &config.Config.Upstreams, config.Config.IgnoreClientTimeout, zapwriter.Logger("zipper"))
+	if err := config.Config.SetZipper(z); err != nil {
 		logger.Fatal("failed to setup zipper",
 			zap.Error(err),
 		)
@@ -203,9 +203,7 @@ func main() {
 				r.HandleFunc(config.Config.Prefix+"/debug/pprof/trace", pprof.Trace)
 			}
 
-			handler := handlers.CompressHandler(r)
-			handler = handlers.CORS()(handler)
-			handler = handlers.ProxyHeaders(handler)
+			handler := carbonapiHttp.WrapHandlers(r)
 
 			logger.Info("expvar handler will listen on a separate address/port",
 				zap.String("expvar_listen", config.Config.Expvar.Listen),
@@ -220,9 +218,12 @@ func main() {
 	}
 
 	r := carbonapiHttp.InitHandlers(config.Config.HeadersToPass, config.Config.HeadersToLog)
-	handler := handlers.CompressHandler(r)
-	handler = handlers.CORS()(handler)
-	handler = handlers.ProxyHeaders(handler)
+	if cfg := config.Config.Prometheus; cfg.Enabled {
+		if err := carbonapiHttp.RegisterPrometheus(r, config.Config.Prefix, cfg, z.z.PrometheusBackends()); err != nil {
+			logger.Fatal("failed to register Prometheus query endpoint", zap.Error(err))
+		}
+	}
+	handler := carbonapiHttp.WrapHandlers(r)
 
 	for _, listener := range config.Config.Listeners {
 		serve(listener, handler)

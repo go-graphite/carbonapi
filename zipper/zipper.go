@@ -376,3 +376,21 @@ func (z Zipper) TagValues(ctx context.Context, query string, limit int64) ([]str
 
 	return data, nil
 }
+
+// PrometheusBackends returns the configured leaf groups without expanding
+// round-robin groups or building a second set of transports.
+func (z *Zipper) PrometheusBackends() []types.BackendServer {
+	var backends []types.BackendServer
+	var visit func(types.BackendServer)
+	visit = func(group types.BackendServer) {
+		if branch, ok := group.(*broadcast.BroadcastGroup); ok {
+			for _, child := range branch.Children() {
+				visit(child)
+			}
+			return
+		}
+		backends = append(backends, group)
+	}
+	visit(z.backend)
+	return backends
+}
