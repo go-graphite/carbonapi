@@ -843,15 +843,23 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		maxSamples = math.MaxInt
 		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
 	}
-	if query.strictCompatibility && memory == nil && !query.sampleStats.EnablePerStepStats &&
-		!ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval {
-		if planner, ok := querier.(interface {
-			PrepareSelectDemand(*parser.EvalStmt, int)
-		}); ok {
-			planner.PrepareSelectDemand(s, ng.maxSamplesPerQuery)
-		}
+	planner, canPlan := querier.(interface {
+		PrepareSelectDemand(*parser.EvalStmt, int, bool) bool
+		FinishSelectDemand()
+		SelectDemandParsed(context.Context, *storage.SelectHints, *parser.VectorSelector) storage.SeriesSet
+	})
+	planned := canPlan && (query.strictCompatibility || ng.rangeParallelism > 1) &&
+		memory == nil && !query.sampleStats.EnablePerStepStats &&
+		!ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval &&
+		planner.PrepareSelectDemand(s, ng.maxSamplesPerQuery, query.strictCompatibility)
+	var selectDemand func(context.Context, *storage.SelectHints, *parser.VectorSelector) storage.SeriesSet
+	if planned && !query.strictCompatibility {
+		selectDemand = planner.SelectDemandParsed
 	}
-	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil)
+	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil, selectDemand)
+	if planned {
+		planner.FinishSelectDemand()
+	}
 	prepareSpanTimer.Finish()
 
 	// Modify the offset of vector and matrix selectors for the @ modifier
@@ -1186,7 +1194,9 @@ func (ng *Engine) getLastSubqueryInterval(path []parser.Node) time.Duration {
 	return interval
 }
 
-func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility, meterSteps bool) {
+func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility, meterSteps bool,
+	selectDemand func(context.Context, *storage.SelectHints, *parser.VectorSelector) storage.SeriesSet,
+) {
 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
@@ -1245,6 +1255,8 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 					}
 					selectSeries = func() storage.SeriesSet { return q.SelectParsed(ctx, hints, alignedStart, n) }
 				}
+			} else if selectDemand != nil {
+				selectSeries = func() storage.SeriesSet { return selectDemand(ctx, hints, n) }
 			}
 			evalRange = 0
 			deferSelect := strictCompatibility && mqeDefersSelector(n, path)

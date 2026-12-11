@@ -6,8 +6,6 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
@@ -20,6 +18,8 @@ const (
 	selectAggregateHeader       = "X-Prom-Select-Aggregate"
 	selectAggregateCountsHeader = "X-Prom-Select-Aggregate-Counts"
 	selectJoinPeerHeader        = "X-Prom-Join-Peer"
+	selectJoinSkippedHeader     = "X-Prom-Join-Skipped-Series"
+	selectJoinSamplesHeader     = "X-Prom-Join-Source-Samples"
 )
 
 type selectDemand struct {
@@ -29,13 +29,13 @@ type selectDemand struct {
 	rangeFunc string
 }
 
-// PrepareSelectDemand is called by the strict engine before selector loading.
-// Keep limit-sensitive queries on the ordinary path. Source counts alone
-// cannot reproduce the evaluator's intermediate sample and memory peaks.
-func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int) {
+// PrepareSelectDemand plans optional Selects before the evaluator loads its
+// inputs. With a finite sample limit, it also sets up an admission check on
+// the whole original expression before any replacement rows reach evaluation.
+func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int, strict bool) bool {
 	if q.remoteRead || q.splitBudget != nil || len(q.backends) != 1 ||
-		q.limits.MaxFetchedSeries != 0 || q.limits.MaxFetchedChunkBytes != 0 || sampleLimit != math.MaxInt {
-		return
+		q.limits.MaxFetchedChunkBytes != 0 {
+		return false
 	}
 	grid := promwire.SelectAggregate{
 		Start: stmt.Start.UnixMilli(), End: stmt.End.UnixMilli(),
@@ -44,9 +44,21 @@ func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int) {
 	if stmt.Start.UnixNano()/int64(time.Millisecond) != grid.Start ||
 		stmt.End.UnixNano()/int64(time.Millisecond) != grid.End ||
 		grid.Lookback <= 0 || grid.End < grid.Start || grid.Step == 0 && grid.Start != grid.End {
-		return
+		return false
 	}
-	q.demands = planJoinKeys(unwrapDemandParens(stmt.Expr), grid.Start, grid.End, grid.Step, sampleLimit)
+	if !strict && !parallelSelectDemand(stmt) {
+		return false
+	}
+	var budget *selectDemandBudget
+	if sampleLimit != math.MaxInt {
+		budget = newSelectDemandBudget(stmt.Expr, grid, sampleLimit, strict)
+		if budget == nil {
+			return false
+		}
+	}
+	if strict {
+		q.demands = planJoinKeys(unwrapDemandParens(stmt.Expr), grid.Start, grid.End, grid.Step, sampleLimit)
+	}
 	rangeCaps := q.backends[0].selectCapabilities() & selectRangeCapabilities
 	parser.Inspect(stmt.Expr, func(n parser.Node, path []parser.Node) error {
 		if call, ok := n.(*parser.Call); rangeCaps != 0 && ok {
@@ -82,6 +94,11 @@ func (q *querier) PrepareSelectDemand(stmt *parser.EvalStmt, sampleLimit int) {
 		q.addDemand(selector, &selectDemand{aggregate: spec})
 		return nil
 	})
+	if len(q.demands) == 0 {
+		return false
+	}
+	q.demandBudget = budget
+	return true
 }
 
 func (q *querier) addDemand(selector *parser.VectorSelector, demand *selectDemand) {
@@ -130,7 +147,7 @@ func (d *selectDemand) request(req promwire.SelectRequest) (promwire.SelectReque
 	case d.peer:
 		req.KeepSourceSeries = true
 		req.JoinPeer = true
-	case len(d.join.keys) != 0:
+	case d.join != nil && len(d.join.keys) != 0:
 		req.KeepSourceSeries = true
 		req.JoinLabels, req.JoinKeys, req.JoinSeriesLimit = d.join.names, d.join.keys, d.join.seriesLimit
 	default:
@@ -146,27 +163,43 @@ func (pushedAggregateSet) AggregatePushedDown() bool { return true }
 // A successful reply without an aggregate echo carries ordinary samples.
 // Treat invalid acknowledged replies as failed offers and retry the original
 // Select without carrying any partial decode state into it.
-func (b backend) selectPlanned(ctx context.Context, req promwire.SelectRequest, alignedStart int64, sampleLimit int, pushed *bool, visit func(promwire.Series, bool) error) (bool, error) {
+func (b backend) selectPlanned(ctx context.Context, req promwire.SelectRequest, alignedStart *int64, sampleLimit, seriesLimit int, checkSamples bool, pushed *bool, visit func(promwire.Series, bool) error) (bool, selectInputCounts, error) {
 	var peer, sourceSeries bool
-	req, required := b.applySelectCapabilities(req, alignedStart)
+	var counts selectInputCounts
+	var required selectCapabilities
+	if alignedStart != nil {
+		req, required = b.applySelectCapabilities(req, *alignedStart)
+	}
 	inspect := func(header http.Header) error {
 		sourceSeries = required&selectSourceSeries != 0
 		peer = req.JoinPeer && header.Get(selectJoinPeerHeader) == "1"
 		*pushed = req.Aggregate.Op != promwire.AggregateNone && header.Get(selectAggregateHeader) == "1"
-		if !*pushed {
-			return nil
+		if *pushed {
+			var ok bool
+			counts, ok = parseSelectInputCounts(header.Get(selectAggregateCountsHeader))
+			if !ok {
+				return fmt.Errorf("invalid Select aggregate source counts")
+			}
+			return counts.check(seriesLimit, sampleLimit)
 		}
-		fields := strings.Fields(header.Get(selectAggregateCountsHeader))
-		if len(fields) == 2 {
-			series, seriesErr := strconv.Atoi(fields[0])
-			samples, samplesErr := strconv.Atoi(fields[1])
-			if seriesErr == nil && samplesErr == nil && series >= 0 && samples >= 0 && samples <= sampleLimit {
-				return nil
+		if len(req.JoinKeys) != 0 && header.Get(selectJoinSkippedHeader) != "" {
+			counts.changed = true
+			if checkSamples {
+				var ok bool
+				counts.samples, ok = nonnegativeCount(header.Get(selectJoinSamplesHeader))
+				if !ok {
+					return errSelectDemandLimit
+				}
+				return counts.check(seriesLimit, sampleLimit)
 			}
 		}
-		return fmt.Errorf("invalid Select aggregate source counts")
+		return nil
 	}
 	decode := selectDecoder(req, func(row promwire.Series) error { return visit(row, sourceSeries) })
-	err := b.readSelectWithCapabilities(ctx, selectPath, req, decode, selectAllCapabilities, required, inspect)
-	return peer, err
+	learn := selectAllCapabilities
+	if alignedStart == nil {
+		learn = selectRangeCapabilities
+	}
+	err := b.readSelectWithCapabilities(ctx, selectPath, req, decode, learn, required, inspect)
+	return peer, counts, err
 }

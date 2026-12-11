@@ -20,17 +20,29 @@ import (
 
 func selectDemandMux(t *testing.T, handler http.Handler, fetchedLimit int) *http.ServeMux {
 	t.Helper()
+	return selectDemandMuxWithLimits(t, handler, QueryLimits{MaxSamples: math.MaxInt, MaxFetchedSeries: fetchedLimit}, "strict", 0)
+}
+
+func selectDemandMuxWithLimits(t *testing.T, handler http.Handler, limits QueryLimits, engine string, caps selectCapabilities) *http.ServeMux {
+	t.Helper()
+	api := selectDemandAPIWithLimits(t, handler, limits, engine, caps)
+	mux := http.NewServeMux()
+	api.RegisterQueries(mux, "")
+	return mux
+}
+
+func selectDemandAPIWithLimits(t *testing.T, handler http.Handler, limits QueryLimits, engine string, caps selectCapabilities) *API {
+	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	api, err := NewWithFrontendOptions([]string{server.URL}, []string{"demo"},
 		[]types.BackendServer{demandTestBackend{server: server}}, 0, DiscoveryOptions{},
-		QueryLimits{MaxSamples: math.MaxInt, MaxFetchedSeries: fetchedLimit}, FrontendOptions{Engine: "strict"})
+		limits, FrontendOptions{Engine: engine})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	api.RegisterQueries(mux, "")
-	return mux
+	api.backends[0].capabilities.Store(uint32(caps))
+	return api
 }
 
 func TestStrictAggregateDemand(t *testing.T) {
