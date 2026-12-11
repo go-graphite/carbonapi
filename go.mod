@@ -17,6 +17,7 @@ require (
 	github.com/go-graphite/gocairo v0.1.0
 	github.com/go-graphite/protocol v1.0.0
 	github.com/golang/protobuf v1.5.4
+	github.com/golang/snappy v1.0.0
 	github.com/gomodule/redigo v1.9.2
 	github.com/gorilla/handlers v1.5.2
 	github.com/json-iterator/go v1.1.12
