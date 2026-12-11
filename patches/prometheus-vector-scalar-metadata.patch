@@ -1,0 +1,64 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -4342,7 +4342,7 @@
+ 			lhsSample.H = histogram
+ 			if changesMetricSchema(op) || returnBool {
+ 				if !ev.enableDelayedNameRemoval {
+-					lhsSample.Metric = lhsSample.Metric.DropReserved(schema.IsMetadataLabel)
++					lhsSample.Metric = dropScalarMetricName(lhsSample.Metric, ev.strictCompatibility)
+ 				}
+ 				lhsSample.DropName = true
+ 			}
+@@ -4350,6 +4350,13 @@
+ 		}
+ 	}
+ 	return enh.Out, lastErr
++}
++
++func dropScalarMetricName(metric labels.Labels, preserveTypeAndUnit bool) labels.Labels {
++	if preserveTypeAndUnit {
++		return metric.DropMetricName()
++	}
++	return metric.DropReserved(schema.IsMetadataLabel)
+ }
+ 
+ // scalarBinop evaluates a binary operation between two Scalars.
+@@ -6187,7 +6194,7 @@
+ 			metadata := slices.Clone(inner)
+ 			if changesMetricSchema(e.Op) || e.ReturnBool {
+ 				for i := range metadata {
+-					metadata[i] = metadata[i].DropReserved(schema.IsMetadataLabel)
++					metadata[i] = dropScalarMetricName(metadata[i], ev.strictCompatibility)
+ 				}
+ 			}
+ 			return metadata, true
+--- a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
++++ b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+@@ -593,7 +593,7 @@
+ 	if !e.Op.IsComparisonOperator() || e.ReturnBool {
+ 		ls = make([]labels.Labels, len(child.metadata))
+ 		for i, l := range child.metadata {
+-			ls[i] = l.DropReserved(schema.IsMetadataLabel)
++			ls[i] = l.DropMetricName()
+ 			dropped := memoryLabels(l) - memoryLabels(ls[i])
+ 			m.release(dropped)
+ 			child.metaBytes -= dropped
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -18,7 +18,6 @@
+ 
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"github.com/prometheus/prometheus/promql/parser"
+-	"github.com/prometheus/prometheus/schema"
+ )
+ 
+ type rangeBinarySeries struct {
+@@ -181,7 +180,7 @@
+ 			metric := series.Metric
+ 			changeSchema := changesMetricSchema(expr.Op) || expr.ReturnBool
+ 			if changeSchema && !ev.enableDelayedNameRemoval {
+-				metric = metric.DropReserved(schema.IsMetadataLabel)
++				metric = dropScalarMetricName(metric, ev.strictCompatibility)
+ 			}
+ 			dropName = series.DropName || changeSchema
+ 			cached = cachedResultMetric{metric: metric, hash: metric.Hash()}

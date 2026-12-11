@@ -1,0 +1,127 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -3592,9 +3592,14 @@
+ 	return st, t, v, h, true
+ }
+ 
++const (
++	strictSmallFPointClasses = 8  // up to 255 points
++	retainedFPointSlices     = 64 // per large strict size class
++)
++
+ var (
+ 	fPointPool        zeropool.Pool[[]FPoint]
+-	strictFPointPools [bits.UintSize]zeropool.Pool[[]FPoint]
++	strictFPointPools [strictSmallFPointClasses]zeropool.Pool[[]FPoint]
+ 	hPointPool        zeropool.Pool[[]HPoint]
+ 
+ 	// matrixSelectorHPool holds reusable histogram slices used by the matrix
+@@ -3605,6 +3610,16 @@
+ 	matrixSelectorHPool zeropool.Pool[[]HPoint]
+ )
+ 
++// The large strict classes have a fixed number of slots. Float points contain
++// no pointers, and a query can return many more slices than the pool retains.
++var largeStrictFPointPools = func() []chan []FPoint {
++	pools := make([]chan []FPoint, bits.Len(uint(maxPointsSliceSize))-len(strictFPointPools))
++	for i := range pools {
++		pools[i] = make(chan []FPoint, retainedFPointSlices)
++	}
++	return pools
++}()
++
+ func (ev *evaluator) getFPointSlice(sz int) []FPoint {
+ 	if !ev.strictCompatibility {
+ 		if p := fPointPool.Get(); p != nil {
+@@ -3613,7 +3628,20 @@
+ 		return make([]FPoint, 0, min(sz, maxPointsSliceSize))
+ 	}
+ 	sz = min(sz, maxPointsSliceSize)
+-	if p := strictFPointPools[bits.Len(uint(sz))].Get(); p != nil && cap(p) >= sz {
++	if sz == 0 {
++		return make([]FPoint, 0)
++	}
++	class := bits.Len(uint(sz)) - 1
++	var p []FPoint
++	if class < len(strictFPointPools) {
++		p = strictFPointPools[class].Get()
++	} else {
++		select {
++		case p = <-largeStrictFPointPools[class-len(strictFPointPools)]:
++		default:
++		}
++	}
++	if cap(p) >= sz {
+ 		return p
+ 	}
+ 	return make([]FPoint, 0, sz)
+@@ -3628,8 +3656,18 @@
+ 		}
+ 		return
+ 	}
+-	if n := cap(p); n > 0 && n <= maxPointsSliceSize {
+-		strictFPointPools[bits.Len(uint(n))].Put(p[:0])
++	n := cap(p)
++	if n == 0 || n > maxPointsSliceSize {
++		return
++	}
++	class := bits.Len(uint(n)) - 1
++	if class < len(strictFPointPools) {
++		strictFPointPools[class].Put(p[:0])
++		return
++	}
++	select {
++	case largeStrictFPointPools[class-len(strictFPointPools)] <- p[:0]:
++	default:
+ 	}
+ }
+ 
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/eval_buffer_pool_test.go
+@@ -0,0 +1,46 @@
++package promql
++
++import (
++	"math/bits"
++	"testing"
++)
++
++func TestStrictLargePointPoolBound(t *testing.T) {
++	ev := evaluator{strictCompatibility: true}
++	for i, pool := range largeStrictFPointPools {
++		pointCapacity := 1 << (i + len(strictFPointPools))
++		// Isolate each size class without relying on process-wide GC.
++		for len(pool) > 0 {
++			<-pool
++		}
++		t.Cleanup(func() {
++			for len(pool) > 0 {
++				<-pool
++			}
++		})
++		for j := 0; j < retainedFPointSlices+2; j++ {
++			putFPointSlice(make([]FPoint, 1, pointCapacity), true)
++		}
++		if got := len(pool); got != retainedFPointSlices {
++			t.Fatalf("capacity %d retained %d slices, want %d", pointCapacity, got, retainedFPointSlices)
++		}
++		first := ev.getFPointSlice(pointCapacity)
++		second := ev.getFPointSlice(pointCapacity)
++		if len(first) != 0 || len(second) != 0 || cap(first) < pointCapacity || cap(second) < pointCapacity {
++			t.Fatalf("capacity %d returned unusable leases", pointCapacity)
++		}
++		first = append(first, FPoint{F: 1})
++		second = append(second, FPoint{F: 2})
++		if first[0].F != 1 || second[0].F != 2 {
++			t.Fatalf("capacity %d returned overlapping leases", pointCapacity)
++		}
++	}
++	oversizedCapacity := maxPointsSliceSize + 1
++	class := bits.Len(uint(maxPointsSliceSize)) - 1
++	last := largeStrictFPointPools[class-len(strictFPointPools)]
++	before := len(last)
++	putFPointSlice(make([]FPoint, 1, oversizedCapacity), true)
++	if len(last) != before {
++		t.Fatal("strict pool retained an oversized slice")
++	}
++}

@@ -143,6 +143,12 @@ func decodeString(t *nameTable, data string, index int) (string, int) {
 	return t.ToName(num), index
 }
 
+// MapKey returns the opaque encoding returned by Bytes as a string.
+// Like Labels, the key can only be kept while its backing storage is immutable.
+func (ls Labels) MapKey() string {
+	return string(ls.Bytes(nil))
+}
+
 // Bytes returns an opaque, not-human-readable, encoding of ls, usable as a map key.
 // Encoding may change over time or between runs of Prometheus.
 func (ls Labels) Bytes(buf []byte) []byte {
@@ -624,6 +630,12 @@ func (b *Builder) Reset(base Labels) {
 			b.del = append(b.del, l.Name)
 		}
 	})
+}
+
+// Overwrite writes the modified labels and returns the unused scratch buffer.
+func (b *Builder) Overwrite(ls *Labels, scratch []byte) []byte {
+	*ls = b.Labels()
+	return scratch
 }
 
 // Labels returns the labels from the builder.

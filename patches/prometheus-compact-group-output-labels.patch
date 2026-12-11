@@ -1,0 +1,19 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -5349,6 +5349,16 @@
+ 
+ func generateGroupingLabels(enh *EvalNodeHelper, metric labels.Labels, without bool, grouping []string) labels.Labels {
+ 	if b := groupingLabelBuilder(enh, metric, without, grouping); b != nil {
++		if enh.strictCompatibility && labels.ImplementationName == "stringlabels" {
++			// Grouping can discard most of the input labels. Reuse scratch for
++			// projection and retain only the bytes in the resulting label set.
++			var group labels.Labels
++			enh.lblResultBuf = b.Overwrite(&group, enh.lblResultBuf)
++			if labels.Equal(group, metric) {
++				return metric
++			}
++			return group.Copy()
++		}
+ 		return b.Labels()
+ 	}
+ 	return labels.EmptyLabels()

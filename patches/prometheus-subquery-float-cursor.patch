@@ -1,0 +1,116 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2958,6 +2958,7 @@
+ 		// DropName set, we should respect that.
+ 		dropName := (e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time")
+ 		vectorVals := make([]Vector, len(e.Args)-1)
++		orderedFloatWindows := ev.inSubquery && floatWindow != nil && ev.memory == nil
+ 		for i, s := range selVS.Series {
+ 			var estimated memorySeriesPoints
+ 			if err := contextDone(ctx, "expression evaluation"); err != nil {
+@@ -2977,7 +2978,18 @@
+ 				floatWindow.lastReset = 0
+ 			}
+ 			chkIter = s.Iterator(chkIter)
+-			it.Reset(chkIter)
++			var walkFloats bool
++			if orderedFloatWindows {
++				if ordered, ok := s.(interface{ OrderedFloats() bool }); ok {
++					walkFloats = ordered.OrderedFloats()
++				}
++			}
++			var cursor chunkenc.ValueType
++			if walkFloats {
++				cursor = chkIter.Next()
++			} else {
++				it.Reset(chkIter)
++			}
+ 
+ 			// Check if input series already wants to drop the name (e.g., from subquery).
+ 			inputDropName := false
+@@ -3029,7 +3041,11 @@
+ 						mint -= durationMilliseconds(ev.lookbackDelta)
+ 						maxt += durationMilliseconds(ev.lookbackDelta)
+ 					}
+-					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
++					if walkFloats {
++						floats = ev.matrixIterFloatSlice(chkIter, &cursor, mint, maxt, floats, floatWindow)
++					} else {
++						floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
++					}
+ 				}
+ 				if len(floats)+len(histograms) == 0 {
+ 					continue
+@@ -3102,7 +3118,9 @@
+ 					}
+ 				}
+ 				// Only buffer stepRange milliseconds from the second step on.
+-				it.ReduceDelta(stepRange)
++				if !walkFloats {
++					it.ReduceDelta(stepRange)
++				}
+ 			}
+ 			if memory != nil {
+ 				memory.finish(i, ss, ev, estimated)
+@@ -3697,6 +3715,61 @@
+ 	if w != nil && len(points) > 0 && f < points[len(points)-1].F {
+ 		w.lastReset = len(points)
+ 	}
++}
++
++// matrixIterFloatSlice advances an ordered float iterator and keeps the
++// overlapping samples directly in floats. The current iterator point stays
++// positioned at or past maxt so the next step can consume it without a ring.
++func (ev *evaluator) matrixIterFloatSlice(
++	it chunkenc.Iterator, cursor *chunkenc.ValueType, mint, maxt int64, floats []FPoint, window *floatRangeWindow,
++) []FPoint {
++	drop := 0
++	for drop < len(floats) && floats[drop].T <= mint {
++		drop++
++	}
++	ev.currentSamples -= drop
++	window.lastReset = max(0, window.lastReset-drop)
++	if drop != 0 {
++		copy(floats, floats[drop:])
++		floats = floats[:len(floats)-drop]
++	}
++
++	if *cursor != chunkenc.ValNone && it.AtT() < mint {
++		*cursor = it.Seek(mint)
++	}
++	after := mint
++	if len(floats) != 0 {
++		after = floats[len(floats)-1].T
++	}
++	previous := len(floats)
++	for *cursor != chunkenc.ValNone {
++		t, f := it.At()
++		if t > maxt {
++			break
++		}
++		if t > after && !value.IsStaleNaN(f) {
++			if floats == nil {
++				floats = ev.getFPointSlice(16)
++			}
++			window.observe(floats, f)
++			floats = append(floats, FPoint{T: t, F: f})
++		}
++		if t == maxt {
++			break
++		}
++		*cursor = it.Next()
++	}
++	if *cursor == chunkenc.ValNone {
++		if err := it.Err(); err != nil {
++			ev.error(err)
++		}
++	}
++	ev.currentSamples += len(floats) - previous
++	if ev.currentSamples > ev.maxSamples {
++		ev.error(ErrTooManySamples(env))
++	}
++	ev.samplesStats.UpdatePeak(ev.currentSamples)
++	return floats
+ }
+ 
+ // matrixIterSlice populates a matrix vector covering the requested range for a

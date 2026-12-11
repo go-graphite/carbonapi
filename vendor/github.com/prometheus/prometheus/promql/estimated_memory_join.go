@@ -593,7 +593,7 @@ func (n *memoryPlanNode) scalar(m *estimatedMemory, e *parser.BinaryExpr) memory
 	if !e.Op.IsComparisonOperator() || e.ReturnBool {
 		ls = make([]labels.Labels, len(child.metadata))
 		for i, l := range child.metadata {
-			ls[i] = l.DropReserved(schema.IsMetadataLabel)
+			ls[i] = l.DropMetricName()
 			dropped := memoryLabels(l) - memoryLabels(ls[i])
 			m.release(dropped)
 			child.metaBytes -= dropped
@@ -865,7 +865,7 @@ func (m *estimatedMemory) joinLeftContributors(b *memoryInputBuffer, indices []i
 
 func memoryJoinOutputs(e *parser.BinaryExpr, many, one []labels.Labels) []memoryJoinOutput {
 	matching := e.VectorMatching
-	key := vectorMatchKey(matching, nil)
+	key := vectorMatchKey(matching, nil, true)
 	include := slices.Clone(matching.Include)
 	slices.Sort(include)
 	oneGroups := make(map[string]map[string]*memoryJoinSide)
@@ -1065,7 +1065,7 @@ func (n *memoryPlanNode) intersection(m *estimatedMemory, e *parser.BinaryExpr) 
 	}
 	right := n.children[1].open(m)
 	m.release(right.metaBytes)
-	key := vectorMatchKey(e.VectorMatching, nil)
+	key := vectorMatchKey(e.VectorMatching, nil, true)
 	groups := make(map[string]*memorySetGroup)
 	leftGroups := make([]*memorySetGroup, len(left.metadata))
 	rightGroups := make([]*memorySetGroup, len(right.metadata))
@@ -1188,7 +1188,7 @@ func (n *memoryPlanNode) union(m *estimatedMemory, e *parser.BinaryExpr) memoryS
 	if len(right.metadata) == 0 {
 		return m.deduplicate(passThrough(left, right))
 	}
-	key := vectorMatchKey(e.VectorMatching, nil)
+	key := vectorMatchKey(e.VectorMatching, nil, true)
 	groups := make(map[string]*memorySetGroup)
 	for i, l := range left.metadata {
 		k := key(l)

@@ -1,0 +1,36 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2958,7 +2958,10 @@
+ 		// DropName set, we should respect that.
+ 		dropName := (e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time")
+ 		vectorVals := make([]Vector, len(e.Args)-1)
+-		orderedFloatWindows := ev.inSubquery && floatWindow != nil && ev.memory == nil
++		firstMax, lastMax := ev.startTimestamp-offset, ev.endTimestamp-offset
++		// The cursor requires monotonically increasing window boundaries.
++		orderedFloatWindows := ev.inSubquery && floatWindow != nil && ev.memory == nil && ev.memoryPlan == nil &&
++			firstMax <= lastMax && firstMax-selRange < firstMax
+ 		for i, s := range selVS.Series {
+ 			var estimated memorySeriesPoints
+ 			if err := contextDone(ctx, "expression evaluation"); err != nil {
+@@ -3048,6 +3051,21 @@
+ 					}
+ 				}
+ 				if len(floats)+len(histograms) == 0 {
++					if walkFloats {
++						if cursor == chunkenc.ValNone {
++							break
++						}
++						if next := chkIter.AtT(); next > maxt {
++							// Round up to the first step that can include next.
++							// The loop increment accounts for one step.
++							skip := (uint64(next) - uint64(maxt) - 1) / uint64(ev.interval)
++							if skip >= uint64(numSteps-step-1) {
++								break
++							}
++							ts += int64(skip) * ev.interval
++							step += int(skip)
++						}
++					}
+ 					continue
+ 				}
+ 				// fullWindowCount reflects the matrix window consumed at this

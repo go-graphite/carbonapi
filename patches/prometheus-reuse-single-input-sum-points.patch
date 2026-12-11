@@ -1,0 +1,30 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2048,6 +2048,27 @@
+ 	slices.Reverse(result)
+ 	for i := range seriesToResult {
+ 		seriesToResult[i] = groupCount - 1 - seriesToResult[i]
++	}
++	if ev.strictCompatibility && ev.inSubquery && ev.memory == nil && !ev.disableRangeFastPaths && aggExpr.Op == parser.SUM {
++		// With one float input, every output point follows consumption of the
++		// point it replaces. Preserve the regular aggregation and its sample
++		// accounting, while transferring ownership of the points to the result.
++		owners := make([]int, len(result))
++		for i, group := range seriesToResult {
++			if owners[group] == 0 {
++				owners[group] = i + 1
++			} else {
++				owners[group] = -1
++			}
++		}
++		for i, owner := range owners {
++			if owner > 0 {
++				s := &origMatrix[owner-1]
++				if len(s.Histograms) == 0 {
++					result[i].Floats, s.Floats = s.Floats[:0], nil
++				}
++			}
++		}
+ 	}
+ 	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
+ 		dst := 0

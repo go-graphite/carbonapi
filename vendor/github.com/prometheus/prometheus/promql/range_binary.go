@@ -18,7 +18,6 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
-	"github.com/prometheus/prometheus/schema"
 )
 
 type rangeBinarySeries struct {
@@ -69,9 +68,9 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 		return nil, false
 	}
 
-	// Keep the input point slices intact for the pool and metadata. Cursors
-	// are advanced in timestamp order, with left inputs visited in their
-	// original order (after the same swap as VectorBinop).
+	// Each left point can produce at most one result. Write into the part
+	// of its slice already consumed by the cursor, preserving the original
+	// traversal order (after the same swap as VectorBinop).
 	cursors := make([]int, len(left)+len(right))
 	leftNext, rightNext := cursors[:len(left)], cursors[len(left):]
 	tempNumSamples := ev.currentSamples
@@ -120,7 +119,7 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 			}
 
 			if slot.Floats == nil {
-				slot.Floats = ev.getFPointSlice(numSteps)
+				slot.Floats = points[:0]
 				byHash[slot.hash] = i
 			}
 			slot.Floats = append(slot.Floats, FPoint{T: ts, F: f})
@@ -132,10 +131,15 @@ func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.Bina
 		ev.samplesStats.UpdatePeak(tempNumSamples + gathered)
 	}
 
-	for _, matrix := range matrices {
-		for _, series := range matrix {
+	// Only unmatched inputs remain owned by this evaluator. The outputs
+	// own the other left buffers until their consumer releases them.
+	for i, series := range left {
+		if slots[i].Floats == nil {
 			putFPointSlice(series.Floats, ev.strictCompatibility)
 		}
+	}
+	for _, series := range right {
+		putFPointSlice(series.Floats, ev.strictCompatibility)
 	}
 	// Use the original first-emission map assembly. The caller still applies
 	// MQE metadata order where needed and sorts the public range result.
@@ -154,7 +158,7 @@ func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix
 		if matching.FillValues.LHS != nil || matching.FillValues.RHS != nil {
 			return nil, nil, false
 		}
-		signature = vectorMatchKey(matching, make([]byte, 0, 1024))
+		signature = vectorMatchKey(matching, make([]byte, 0, 1024), true)
 		rightBySignature = make(map[string]int, len(right))
 		for i, series := range right {
 			key := signature(series.Metric)
@@ -176,7 +180,7 @@ func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix
 			metric := series.Metric
 			changeSchema := changesMetricSchema(expr.Op) || expr.ReturnBool
 			if changeSchema && !ev.enableDelayedNameRemoval {
-				metric = metric.DropReserved(schema.IsMetadataLabel)
+				metric = dropScalarMetricName(metric, ev.strictCompatibility)
 			}
 			dropName = series.DropName || changeSchema
 			cached = cachedResultMetric{metric: metric, hash: metric.Hash()}

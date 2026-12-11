@@ -1,0 +1,61 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1792,6 +1792,18 @@
+ 		matrixes[i] = val.(Matrix)
+ 	}
+ 
++	// Errors, annotations and sample counts from both children are already
++	// accounted for. A join with two empty inputs cannot produce points.
++	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths && binary != nil && matching != nil &&
++		len(matrixes[0]) == 0 && len(matrixes[1]) == 0 && ev.currentSamples <= ev.maxSamples {
++		if err := contextDone(ctx, "expression evaluation"); err != nil {
++			ev.error(err)
++		}
++		ev.samplesStats.UpdatePeak(ev.currentSamples)
++		ev.currentSamples = originalNumSamples
++		return Matrix{}, warnings
++	}
++
+ 	if ev.strictCompatibility && binary != nil && !ev.disableRangeFastPaths && numSteps > 1 {
+ 		if mat, ok := ev.rangeEvalFloatBinary(ctx, binary, matrixes, numSteps); ok {
+ 			ev.currentSamples = originalNumSamples + mat.TotalSamples()
+@@ -1979,6 +1991,14 @@
+ }
+ 
+ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.AggregateExpr, sortedGrouping []string, inputMatrix Matrix, params *fParams) (Matrix, annotations.Annotations) {
++	// Parameterized aggregations must still validate their parameters and
++	// report warnings even when no series were selected.
++	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths && len(inputMatrix) == 0 && aggExpr.Param == nil && ev.currentSamples <= ev.maxSamples {
++		if err := contextDone(ctx, "expression evaluation"); err != nil {
++			ev.error(err)
++		}
++		return nil, nil
++	}
+ 	// Keep a copy of the original point slice so that it can be returned to the pool.
+ 	origMatrix := slices.Clone(inputMatrix)
+ 	defer func() {
+@@ -2389,15 +2409,18 @@
+ 		subqStart += subqInterval
+ 	}
+ 
+-	// Subquery children always track per-step samples-read (independent of
+-	// the parent's per-step setting) so MergeSamplesReadFromSubquery can
+-	// attribute each subquery iteration to a parent step and drop iterations
+-	// that fall in gaps between parent windows. The arrays don't escape this
+-	// call.
++	// Multi-step parents use the child's per-step counts for window
++	// attribution. An instant parent uses the child's total. Keep the
++	// estimated-memory charge for the reference evaluator's allocations.
+ 	if m := ev.memory; m != nil && subqStart <= subqEnd {
+ 		m.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
+ 	}
+-	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
++	var childStats *stats.QuerySamples
++	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths && ev.numSteps() == 1 {
++		childStats = ev.samplesStats.NewChild()
++	} else {
++		childStats = stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
++	}
+ 	newEv := &evaluator{
+ 		startTimestamp:           subqStart,
+ 		endTimestamp:             subqEnd,

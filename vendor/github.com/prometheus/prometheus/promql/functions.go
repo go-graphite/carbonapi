@@ -2699,11 +2699,11 @@ func (ev *evaluator) mqeTransformMetadata(expr *parser.Call, transform func(labe
 	last := make(map[string]int, len(inner))
 	for i, ls := range inner {
 		metadata[i] = transform(ls)
-		last[string(metadata[i].Bytes(nil))] = i
+		last[metadata[i].MapKey()] = i
 	}
 	unique := metadata[:0]
 	for i, ls := range metadata {
-		if last[string(ls.Bytes(nil))] == i {
+		if last[ls.MapKey()] == i {
 			unique = append(unique, ls)
 		}
 	}

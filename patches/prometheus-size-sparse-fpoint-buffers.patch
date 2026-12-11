@@ -1,0 +1,28 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2300,7 +2300,11 @@
+ 					if memory != nil {
+ 						estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
+ 					}
+-					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
++					size := numSteps
++					if ev.strictCompatibility && ev.memory == nil {
++						size -= step
++					}
++					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, size)
+ 				}
+ 				if recordOrigT {
+ 					// This is an info metric, where we want to track the original sample timestamp.
+@@ -3056,7 +3060,11 @@
+ 								if memory != nil {
+ 									estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
+ 								}
+-								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
++								size := numSteps
++								if ev.strictCompatibility && ev.memory == nil {
++									size -= step
++								}
++								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, size)
+ 							}
+ 							ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
+ 						}
