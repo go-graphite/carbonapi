@@ -6,16 +6,18 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
-// PrometheusConfig controls the optional Prometheus instant-query endpoint.
+// PrometheusConfig controls the optional Prometheus query endpoints.
 type PrometheusConfig struct {
-	Enabled        bool     `mapstructure:"enabled"`
-	Backends       []string `mapstructure:"backends"`
-	AllowedTenants []string `mapstructure:"allowed_tenants"`
+	Enabled                bool          `mapstructure:"enabled"`
+	Backends               []string      `mapstructure:"backends"`
+	AllowedTenants         []string      `mapstructure:"allowed_tenants"`
+	SplitQueriesByInterval time.Duration `mapstructure:"split_queries_by_interval"`
 }
 
-// IsZero omits the disabled endpoint from serialized configuration.
+// IsZero omits the disabled Prometheus settings from serialized configuration.
 func (c PrometheusConfig) IsZero() bool { return !c.Enabled }
 
 var tenantID = regexp.MustCompile(`^[a-zA-Z0-9!_.*'()-]{1,150}$`)
@@ -23,6 +25,9 @@ var tenantID = regexp.MustCompile(`^[a-zA-Z0-9!_.*'()-]{1,150}$`)
 func (c PrometheusConfig) Validate() error {
 	if !c.Enabled {
 		return nil
+	}
+	if c.SplitQueriesByInterval < 0 || c.SplitQueriesByInterval%time.Millisecond != 0 {
+		return errors.New("prometheus.split_queries_by_interval must be zero or a positive whole number of milliseconds")
 	}
 	if len(c.Backends) == 0 {
 		return errors.New("prometheus.backends must list at least one v2 or v3 upstream")

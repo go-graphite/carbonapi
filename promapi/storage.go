@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -16,8 +17,9 @@ import (
 )
 
 type queryable struct {
-	tenant   string
-	backends []backend
+	tenant      string
+	backends    []backend
+	splitBudget *rangeSplitBudget
 }
 
 func (q queryable) Querier(mint, maxt int64) (storage.Querier, error) {
@@ -31,6 +33,9 @@ type querier struct {
 
 func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 	req := promwire.SelectRequest{Tenant: q.tenant, Start: q.mint, End: q.maxt}
+	// PromQL supplies the inclusive selector window, already widened for
+	// lookback or range and shifted by offsets. The part start is an
+	// evaluation boundary, never a lower limit on samples.
 	if hints != nil {
 		req.Start, req.End = hints.Start, hints.End
 	}
@@ -63,6 +68,17 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 			if _, duplicate := ls.HasDuplicateLabelNames(); duplicate {
 				return errors.New("select backend returned duplicate label names")
 			}
+			if b := q.splitBudget; b != nil {
+				if !b.use(len(in.Samples)) || in.Samples[0].Timestamp < req.Start || in.Samples[len(in.Samples)-1].Timestamp > req.End {
+					return errUnsafeRangeSplit
+				}
+				// Rate drops metadata labels. Disjoint parts must not hide
+				// distinct input series that have the same output labels.
+				if b.rateMetric != "" && (ls.Get(labels.MetricName) != b.rateMetric ||
+					ls.Has(model.MetricTypeLabel) || ls.Has(model.MetricUnitLabel)) {
+					return errUnsafeRangeSplit
+				}
+			}
 			key := string(ls.Bytes(nil))
 			if i, ok := positions[key]; ok {
 				all[i].samples = mergeSamples(all[i].samples, in.Samples)
@@ -75,7 +91,7 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 		if err != nil {
 			var tooMany promql.ErrTooManySamples
 			switch {
-			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.As(err, &tooMany):
+			case errors.Is(err, errUnsafeRangeSplit), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.As(err, &tooMany):
 				return storage.ErrSeriesSet(err)
 			default:
 				return storage.ErrSeriesSet(promql.ErrStorage{Err: err})

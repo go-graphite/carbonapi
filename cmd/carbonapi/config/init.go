@@ -370,6 +370,7 @@ func SetUpViper(logger *zap.Logger, configPath *string, exactConfig bool, viperP
 	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	_ = viper.BindEnv("tz", "carbonapi_tz")
 	viper.SetDefault("prometheus.enabled", false)
+	viper.SetDefault("prometheus.split_queries_by_interval", time.Duration(0))
 	viper.SetDefault("listeners", []Listener{})
 	viper.SetDefault("concurency", 20)
 	viper.SetDefault("cache.type", "mem")

@@ -151,11 +151,14 @@ func backendGroups(t *testing.T, groups ...types.BackendV2) []types.BackendServe
 }
 
 func request(a *API, method string, params map[string]string, tenants ...string) *httptest.ResponseRecorder {
+	return queryRequest(a.Query, "/api/v1/query", method, params, tenants...)
+}
+
+func queryRequest(handler http.HandlerFunc, path, method string, params map[string]string, tenants ...string) *httptest.ResponseRecorder {
 	form := url.Values{}
 	for k, v := range params {
 		form.Set(k, v)
 	}
-	path := "/api/v1/query"
 	var body io.Reader
 	if method == http.MethodPost {
 		body = strings.NewReader(form.Encode())
@@ -170,7 +173,7 @@ func request(a *API, method string, params map[string]string, tenants ...string)
 		r.Header.Add(TenantHeader, tenant)
 	}
 	w := httptest.NewRecorder()
-	a.Query(w, r)
+	handler(w, r)
 	return w
 }
 

@@ -1,4 +1,4 @@
-// Package promapi serves Prometheus instant queries against CarbonAPI upstreams.
+// Package promapi serves Prometheus queries against CarbonAPI upstreams.
 package promapi
 
 import (
@@ -24,17 +24,27 @@ const (
 	maxSamples       = 50_000_000
 	maxQueryTime     = 2 * time.Minute
 	maxQueryFormSize = 1 << 20
+	defaultLookback  = 5 * time.Minute
 )
 
-// API serves the JSON instant-query endpoint with a stock Prometheus engine.
+// API serves the JSON query endpoints with a stock Prometheus engine.
 type API struct {
-	engine   *promql.Engine
-	backends []backend
-	tenants  map[string]struct{}
+	engine        *promql.Engine
+	backends      []backend
+	tenants       map[string]struct{}
+	splitInterval time.Duration
 }
 
-// New binds the enabled endpoint to explicit upstream URLs and tenant IDs.
+// New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
 func New(urls, tenants []string, groups []types.BackendServer) (*API, error) {
+	return NewWithSplitInterval(urls, tenants, groups, 0)
+}
+
+// NewWithSplitInterval enables range splitting at the supplied interval. Zero uses whole queries.
+func NewWithSplitInterval(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration) (*API, error) {
+	if splitInterval < 0 || splitInterval%time.Millisecond != 0 {
+		return nil, errors.New("split interval must be zero or a positive whole number of milliseconds")
+	}
 	backends, err := selectBackends(urls, groups)
 	if err != nil {
 		return nil, err
@@ -46,31 +56,18 @@ func New(urls, tenants []string, groups []types.BackendServer) (*API, error) {
 	engine := promql.NewEngine(promql.EngineOpts{
 		MaxSamples:               maxSamples,
 		Timeout:                  maxQueryTime,
-		LookbackDelta:            5 * time.Minute,
+		LookbackDelta:            defaultLookback,
 		NoStepSubqueryIntervalFn: func(int64) int64 { return time.Minute.Milliseconds() },
 		EnableAtModifier:         true,
 		EnableNegativeOffset:     true,
 	})
-	return &API{engine: engine, backends: backends, tenants: allowed}, nil
+	return &API{engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval}, nil
 }
 
 // Query executes a GET or form POST to /api/v1/query.
 func (a *API) Query(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	tenant, ok := a.authorizedTenant(r)
+	tenant, ok := a.parseQueryForm(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", errors.New("tenant is not authorized"))
-		return
-	}
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, maxQueryFormSize)
-	}
-	if err := r.ParseForm(); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_data", err)
 		return
 	}
 	limit, err := parseLimit(r.Form.Get("limit"))
@@ -83,33 +80,14 @@ func (a *API) Query(w http.ResponseWriter, r *http.Request) {
 		writeInvalidParam(w, "time", fmt.Errorf("invalid time value for 'time': %w", err))
 		return
 	}
-	ctx := r.Context()
-	if value := r.Form.Get("timeout"); value != "" {
-		timeout, err := parseDuration(value)
-		if err != nil {
-			writeInvalidParam(w, "timeout", err)
-			return
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	var lookback time.Duration
-	if value := r.Form.Get("lookback_delta"); value != "" {
-		lookback, err = parseDuration(value)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_data", fmt.Errorf("error parsing lookback delta duration: %w", err))
-			return
-		}
-	}
-	// Prometheus rejects an expired request while admitting it for preparation.
-	if err := ctx.Err(); err != nil {
-		writeInvalidParam(w, "query", err)
+	ctx, cancel, opts := queryOptions(w, r)
+	if opts == nil {
 		return
 	}
+	defer cancel()
 	expression := r.Form.Get("query")
 	q := queryable{tenant: tenant, backends: a.backends}
-	query, err := a.engine.NewInstantQuery(ctx, q, promql.NewPrometheusQueryOpts(false, lookback), expression, ts)
+	query, err := a.engine.NewInstantQuery(ctx, q, opts, expression, ts)
 	if err != nil {
 		writeInvalidParam(w, "query", err)
 		return
@@ -121,6 +99,58 @@ func (a *API) Query(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeResult(w, result, expression, limit)
+}
+
+func (a *API) parseQueryForm(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return "", false
+	}
+	tenant, ok := a.authorizedTenant(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", errors.New("tenant is not authorized"))
+		return "", false
+	}
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, maxQueryFormSize)
+	}
+	if err := r.ParseForm(); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_data", err)
+		return "", false
+	}
+	return tenant, true
+}
+
+func queryOptions(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc, promql.QueryOpts) {
+	ctx := r.Context()
+	cancel := func() {}
+	if value := r.Form.Get("timeout"); value != "" {
+		timeout, err := parseDuration(value)
+		if err != nil {
+			writeInvalidParam(w, "timeout", err)
+			cancel()
+			return nil, nil, nil
+		}
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	var lookback time.Duration
+	if value := r.Form.Get("lookback_delta"); value != "" {
+		var err error
+		lookback, err = parseDuration(value)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_data", fmt.Errorf("error parsing lookback delta duration: %w", err))
+			cancel()
+			return nil, nil, nil
+		}
+	}
+	// Prometheus rejects an expired request while admitting it for preparation.
+	if err := ctx.Err(); err != nil {
+		writeInvalidParam(w, "query", err)
+		cancel()
+		return nil, nil, nil
+	}
+	return ctx, cancel, promql.NewPrometheusQueryOpts(false, lookback)
 }
 
 func (a *API) authorizedTenant(r *http.Request) (string, bool) {
@@ -230,7 +260,11 @@ func writeQueryError(w http.ResponseWriter, err error) {
 }
 
 func writeInvalidParam(w http.ResponseWriter, name string, err error) {
-	writeError(w, http.StatusBadRequest, "bad_data", fmt.Errorf("invalid parameter %q: %w", name, err))
+	writeError(w, http.StatusBadRequest, "bad_data", invalidParam(name, err))
+}
+
+func invalidParam(name string, err error) error {
+	return fmt.Errorf("invalid parameter %q: %w", name, err)
 }
 
 func writeError(w http.ResponseWriter, code int, kind string, err error) {

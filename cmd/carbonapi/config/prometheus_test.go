@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
@@ -20,8 +21,8 @@ func TestPrometheusConfig(t *testing.T) {
 
 	empty := ""
 	SetUpViper(zap.NewNop(), &empty, true, "CARBONAPI_TEST")
-	if Config.Prometheus.Enabled {
-		t.Fatal("Prometheus endpoint enabled by default")
+	if Config.Prometheus.Enabled || Config.Prometheus.SplitQueriesByInterval != 0 {
+		t.Fatal("unexpected default Prometheus settings")
 	}
 
 	Config.Prometheus.Backends = []string{"https://store.example.org"}
@@ -30,12 +31,12 @@ func TestPrometheusConfig(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "carbonapi.yaml")
-	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n")
+	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n  split_queries_by_interval: 6h\n")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	SetUpViper(zap.NewNop(), &path, true, "CARBONAPI_TEST")
-	want := PrometheusConfig{Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}}
+	want := PrometheusConfig{Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}, SplitQueriesByInterval: 6 * time.Hour}
 	if !reflect.DeepEqual(Config.Prometheus, want) {
 		t.Errorf("decoded config %+v, want %+v", Config.Prometheus, want)
 	}
@@ -69,5 +70,23 @@ func TestPrometheusConfigRequiresExplicitScope(t *testing.T) {
 				t.Fatalf("disabled config affected startup: %v", err)
 			}
 		})
+	}
+}
+
+func TestPrometheusSplitInterval(t *testing.T) {
+	cfg := PrometheusConfig{
+		Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"},
+	}
+	for _, interval := range []time.Duration{0, time.Millisecond, 24 * time.Hour} {
+		cfg.SplitQueriesByInterval = interval
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("valid interval %v rejected: %v", interval, err)
+		}
+	}
+	for _, interval := range []time.Duration{-time.Second, time.Microsecond, 1500 * time.Microsecond} {
+		cfg.SplitQueriesByInterval = interval
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("invalid interval %v accepted", interval)
+		}
 	}
 }
