@@ -87,6 +87,32 @@ func TestPrometheusConfig(t *testing.T) {
 	}
 }
 
+func TestPrometheusStrictEngineConfig(t *testing.T) {
+	original := Config
+	t.Cleanup(func() {
+		Config = original
+		viper.Reset()
+	})
+
+	path := filepath.Join(t.TempDir(), "carbonapi.yaml")
+	data := []byte(`prometheus:
+  enabled: true
+  engine: strict
+  backends: ['https://store.example.org']
+  allowed_tenants: ['demo']
+`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	SetUpViper(zap.NewNop(), &path, true, "CARBONAPI_TEST")
+	if !Config.Prometheus.Enabled || Config.Prometheus.Frontend.Engine != "strict" {
+		t.Fatalf("unexpected Prometheus config %+v", Config.Prometheus)
+	}
+	if err := Config.Prometheus.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPrometheusConfigRequiresExplicitScope(t *testing.T) {
 	backend := "https://store.example.org/metrics"
 	for _, tc := range []struct {

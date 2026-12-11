@@ -1,0 +1,1768 @@
+diff --git a/vendor/github.com/prometheus/prometheus/model/histogram/generic.go b/vendor/github.com/prometheus/prometheus/model/histogram/generic.go
+--- a/vendor/github.com/prometheus/prometheus/model/histogram/generic.go
++++ b/vendor/github.com/prometheus/prometheus/model/histogram/generic.go
+@@ -48,6 +48,7 @@
+ 	ErrHistogramCustomBucketsInfinite   = Error{error: errors.New("histogram custom bounds must be finite")}
+ 	ErrHistogramCustomBucketsNaN        = Error{error: errors.New("histogram custom bounds must not be NaN")}
+ 	ErrHistogramsIncompatibleSchema     = Error{error: errors.New("cannot apply this operation on histograms with a mix of exponential and custom bucket schemas")}
++	ErrHistogramsIncompatibleBounds     = Error{error: errors.New("cannot apply this operation on custom buckets histograms with different custom bounds")}
+ 	ErrHistogramCustomBucketsZeroCount  = Error{error: errors.New("custom buckets: must have zero count of 0")}
+ 	ErrHistogramCustomBucketsZeroThresh = Error{error: errors.New("custom buckets: must have zero threshold of 0")}
+ 	ErrHistogramCustomBucketsNegSpans   = Error{error: errors.New("custom buckets: must not have negative spans")}
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -189,7 +189,8 @@
+ 
+ // query implements the Query interface.
+ type query struct {
+-	rangeShards int
++	rangeShards         int
++	strictCompatibility bool
+ 
+ 	// Underlying data provider.
+ 	queryable storage.Queryable
+@@ -215,6 +216,9 @@
+ // RangeShards reports time slices used by an opt-in parallel evaluation.
+ func (q *query) RangeShards() int { return q.rangeShards }
+ 
++// UsesStrictCompatibility reports the evaluator selected for this query.
++func (q *query) UsesStrictCompatibility() bool { return q.strictCompatibility }
++
+ // Statement implements the Query interface.
+ // Calling this after Exec may result in panic,
+ // see https://github.com/prometheus/prometheus/issues/8949.
+@@ -303,6 +307,10 @@
+ 
+ // EngineOpts contains configuration options used when creating a new Engine.
+ type EngineOpts struct {
++	// StrictCompatibility selects Mimir 3.0.1 semantics for supported queries.
++	// Unsupported expressions use the ordinary Prometheus evaluation path.
++	StrictCompatibility bool
++
+ 	// RangeParallelism enables bounded parallel evaluation of independent time slices.
+ 	// Zero preserves the upstream evaluator.
+ 	RangeParallelism int
+@@ -360,6 +368,7 @@
+ // Engine handles the lifetime of queries from beginning to end.
+ // It is connected to a querier.
+ type Engine struct {
++	strictCompatibility     bool
+ 	rangeParallelism        int
+ 	rangeParallelMinSamples int
+ 	rangeParallelMinSteps   int
+@@ -518,6 +527,7 @@
+ 		useStartTimestamps:       opts.UseStartTimestamps,
+ 		parser:                   opts.Parser,
+ 		rangeParallelism:         opts.RangeParallelism,
++		strictCompatibility:      opts.StrictCompatibility,
+ 		rangeParallelMinSamples:  opts.RangeParallelMinSamples,
+ 		rangeParallelMinSteps:    opts.RangeParallelMinSteps,
+ 	}
+@@ -575,6 +585,7 @@
+ 	if err := ng.validateOpts(expr); err != nil {
+ 		return nil, err
+ 	}
++	qry.strictCompatibility = ng.strictCompatibility && supportsStrictCompatibility(expr)
+ 	*pExpr, err = PreprocessExpr(expr, ts, ts, 0)
+ 
+ 	return qry, err
+@@ -599,6 +610,7 @@
+ 	if expr.Type() != parser.ValueTypeVector && expr.Type() != parser.ValueTypeScalar {
+ 		return nil, fmt.Errorf("invalid expression type %q for range query, must be Scalar or instant Vector", parser.DocumentedType(expr.Type()))
+ 	}
++	qry.strictCompatibility = ng.strictCompatibility && supportsStrictCompatibility(expr)
+ 	*pExpr, err = PreprocessExpr(expr, start, end, interval)
+ 
+ 	return qry, err
+@@ -814,7 +826,7 @@
+ 	}
+ 	defer querier.Close()
+ 
+-	ng.populateSeries(ctxPrepare, querier, s)
++	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility)
+ 	prepareSpanTimer.Finish()
+ 
+ 	// Modify the offset of vector and matrix selectors for the @ modifier
+@@ -837,6 +849,7 @@
+ 			enableTypeAndUnitLabels:  ng.enableTypeAndUnitLabels,
+ 			useStartTimestamps:       ng.useStartTimestamps,
+ 			querier:                  querier,
++			strictCompatibility:      query.strictCompatibility,
+ 		}
+ 		query.sampleStats.InitStepTracking(start, start, 1)
+ 
+@@ -886,7 +899,7 @@
+ 
+ 	// Range evaluation.
+ 	var preparedWarnings annotations.Annotations
+-	if ng.rangeParallelism > 1 && durationMilliseconds(s.Interval) > 0 && (timeMilliseconds(s.End)-timeMilliseconds(s.Start))/durationMilliseconds(s.Interval)+1 >= int64(ng.parallelMinSteps()) {
++	if !query.strictCompatibility && ng.rangeParallelism > 1 && durationMilliseconds(s.Interval) > 0 && (timeMilliseconds(s.End)-timeMilliseconds(s.Start))/durationMilliseconds(s.Interval)+1 >= int64(ng.parallelMinSteps()) {
+ 		val, ws, used := ng.evalParallel(ctxInnerEval, query, s, querier)
+ 		preparedWarnings = ws
+ 		if used {
+@@ -910,6 +923,7 @@
+ 		enableTypeAndUnitLabels:  ng.enableTypeAndUnitLabels,
+ 		useStartTimestamps:       ng.useStartTimestamps,
+ 		querier:                  querier,
++		strictCompatibility:      query.strictCompatibility,
+ 	}
+ 	query.sampleStats.InitStepTracking(evaluator.startTimestamp, evaluator.endTimestamp, evaluator.interval)
+ 	val, warnings, err := evaluator.Eval(ctxInnerEval, s.Expr)
+@@ -1075,7 +1089,7 @@
+ 	return interval
+ }
+ 
+-func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt) {
++func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility bool) {
+ 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
+ 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
+ 	// the variable.
+@@ -1104,12 +1118,58 @@
+ 			}
+ 			evalRange = 0
+ 			hints.By, hints.Grouping = extractGroupsFromPath(path)
+-			n.UnexpandedSeriesSet = querier.Select(ctx, true, hints, n.LabelMatchers...)
++			if strictCompatibility && mqeDefersSelector(n, path) {
++				n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: func() storage.SeriesSet {
++					return querier.Select(ctx, true, hints, n.LabelMatchers...)
++				}}
++			} else {
++				n.UnexpandedSeriesSet = querier.Select(ctx, true, hints, n.LabelMatchers...)
++			}
+ 		case *parser.MatrixSelector:
+ 			evalRange = n.Range
+ 		}
+ 		return nil
+ 	})
++}
++
++// mqeDefersSelector reports whether a selector is on the right of an AND or UNLESS.
++func mqeDefersSelector(selector *parser.VectorSelector, path []parser.Node) bool {
++	for i, ancestor := range path {
++		binary, ok := ancestor.(*parser.BinaryExpr)
++		if !ok || binary.Op != parser.LAND && binary.Op != parser.LUNLESS {
++			continue
++		}
++		var child parser.Node = selector
++		if i+1 < len(path) {
++			child = path[i+1]
++		}
++		if child == binary.RHS {
++			return true
++		}
++	}
++	return false
++}
++
++// An empty AND/UNLESS left side never requests right-side metadata in MQE.
++type deferredSeriesSet struct {
++	selectSeries func() storage.SeriesSet
++	set          storage.SeriesSet
++}
++
++func (s *deferredSeriesSet) load() storage.SeriesSet {
++	if s.set == nil {
++		s.set = s.selectSeries()
++		s.selectSeries = nil
++	}
++	return s.set
++}
++
++func (s *deferredSeriesSet) Next() bool                        { return s.load().Next() }
++func (s *deferredSeriesSet) At() storage.Series                { return s.load().At() }
++func (s *deferredSeriesSet) Err() error                        { return s.load().Err() }
++func (s *deferredSeriesSet) Warnings() annotations.Annotations { return s.load().Warnings() }
++func (s *deferredSeriesSet) ExpandSeriesSet(ctx context.Context) ([]storage.Series, annotations.Annotations, error) {
++	return expandSeriesSet(ctx, s.load())
+ }
+ 
+ // selectorEvaluationGrid exposes the actual selector times rather than inferring
+@@ -1254,6 +1314,14 @@
+ 	useStartTimestamps       bool
+ 	rangeOptimizations       bool
+ 	querier                  storage.Querier
++	strictCompatibility      bool
++	mqeMetadata              *mqeMetadataState
++}
++
++type mqeMetadataState struct {
++	series            map[parser.Expr][]labels.Labels
++	matrices          map[parser.Expr]Matrix
++	unknownSubqueries map[*parser.VectorSelector]struct{}
+ }
+ 
+ // errorf causes a panic with the input formatted into an error.
+@@ -1320,6 +1388,8 @@
+ 
+ // EvalNodeHelper stores extra information and caches for evaluating a single node across steps.
+ type EvalNodeHelper struct {
++	strictCompatibility bool
++
+ 	// Evaluation timestamp.
+ 	Ts int64
+ 	// Vector that can be used for output.
+@@ -1506,6 +1576,36 @@
+ // The matching (if provided) can be used to prepare the helper
+ // for each series, then passed to each call funcCall.
+ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatching, funcCall func([]Vector, Matrix, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations), exprs ...parser.Expr) (Matrix, annotations.Annotations) {
++	return ev.rangeEvalWithMetadata(ctx, matching, false, funcCall, exprs...)
++}
++
++func (ev *evaluator) rangeEvalAndUnless(ctx context.Context, matching *parser.VectorMatching, isUnless bool, funcCall func([]Vector, Matrix, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations), exprs ...parser.Expr) (Matrix, annotations.Annotations) {
++	if !ev.strictCompatibility {
++		return ev.rangeEval(ctx, matching, funcCall, exprs...)
++	}
++	left, leftKnown, warnings, err := ev.mqePreflightMetadata(ctx, exprs[0])
++	if err != nil {
++		ev.error(errWithWarnings{err, warnings})
++	}
++	if leftKnown {
++		if len(left) == 0 {
++			return Matrix{}, warnings
++		}
++		right, rightKnown, ws, err := ev.mqePreflightMetadata(ctx, exprs[1])
++		warnings.Merge(ws)
++		if err != nil {
++			ev.error(errWithWarnings{err, warnings})
++		}
++		if rightKnown && !isUnless && len(mqeBinaryMetadata(&parser.BinaryExpr{Op: parser.LAND, VectorMatching: matching}, left, right)) == 0 {
++			return Matrix{}, warnings
++		}
++	}
++	result, ws := ev.rangeEvalWithMetadata(ctx, matching, true, funcCall, exprs...)
++	warnings.Merge(ws)
++	return result, warnings
++}
++
++func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser.VectorMatching, skipEmpty bool, funcCall func([]Vector, Matrix, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations), exprs ...parser.Expr) (Matrix, annotations.Annotations) {
+ 	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
+ 	matrixes := make([]Matrix, len(exprs))
+ 	origMatrixes := make([]Matrix, len(exprs))
+@@ -1514,6 +1614,16 @@
+ 
+ 	var warnings annotations.Annotations
+ 	for i, e := range exprs {
++		if skipEmpty && i == 1 {
++			if metadata, ok := ev.mqeExprMetadata(exprs[0]); ok && len(metadata) == 0 {
++				for _, series := range origMatrixes[0] {
++					putFPointSlice(series.Floats)
++					putHPointSlice(series.Histograms)
++				}
++				ev.currentSamples = originalNumSamples
++				return Matrix{}, warnings
++			}
++		}
+ 		// Functions will take string arguments from the expressions, not the values.
+ 		if e == nil || e.Type() == parser.ValueTypeString {
+ 			continue
+@@ -1539,7 +1649,7 @@
+ 			biggestLen = len(matrixes[i])
+ 		}
+ 	}
+-	enh := &EvalNodeHelper{Out: make(Vector, 0, biggestLen), enableDelayedNameRemoval: ev.enableDelayedNameRemoval}
++	enh := &EvalNodeHelper{Out: make(Vector, 0, biggestLen), enableDelayedNameRemoval: ev.enableDelayedNameRemoval, strictCompatibility: ev.strictCompatibility}
+ 	type seriesAndTimestamp struct {
+ 		Series
+ 		ts int64
+@@ -1726,7 +1836,7 @@
+ 
+ 	var annos annotations.Annotations
+ 
+-	enh := &EvalNodeHelper{enableDelayedNameRemoval: ev.enableDelayedNameRemoval}
++	enh := &EvalNodeHelper{enableDelayedNameRemoval: ev.enableDelayedNameRemoval, strictCompatibility: ev.strictCompatibility}
+ 	tempNumSamples := ev.currentSamples
+ 
+ 	// Create a mapping from input series to output groups.
+@@ -2130,6 +2240,8 @@
+ 		enableTypeAndUnitLabels:  ev.enableTypeAndUnitLabels,
+ 		useStartTimestamps:       ev.useStartTimestamps,
+ 		querier:                  ev.querier,
++		strictCompatibility:      ev.strictCompatibility,
++		mqeMetadata:              ev.mqeMetadata,
+ 	}
+ 
+ 	if subqStart != ev.startTimestamp {
+@@ -2200,11 +2312,82 @@
+ 		}
+ 		vs.Series = append(vs.Series, NewStorageSeries(s))
+ 	}
++	if ev.mqeMetadata != nil {
++		if metadata, known := ev.mqeExprMetadata(subq.Expr); known {
++			ev.mqeMetadata.series[vs] = metadata
++		} else {
++			if ev.mqeMetadata.unknownSubqueries == nil {
++				ev.mqeMetadata.unknownSubqueries = make(map[*parser.VectorSelector]struct{})
++			}
++			ev.mqeMetadata.unknownSubqueries[vs] = struct{}{}
++		}
++	}
+ 	return ms, mat.TotalSamples(), ws
+ }
+ 
+ // eval evaluates the given expression as the given AST expression node requires.
+ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
++	if !ev.strictCompatibility {
++		return ev.evalNode(ctx, expr)
++	}
++	if ev.mqeMetadata == nil {
++		switch e := expr.(type) {
++		case *parser.AggregateExpr:
++			if e.Op == parser.TOPK || e.Op == parser.BOTTOMK {
++				return ev.evalWithMetadata(ctx, expr)
++			}
++		case *parser.BinaryExpr:
++			if e.Op == parser.LAND || e.Op == parser.LUNLESS || e.Op == parser.LOR {
++				return ev.evalWithMetadata(ctx, expr)
++			}
++		}
++		return ev.evalNode(ctx, expr)
++	}
++	return ev.evalWithMetadata(ctx, expr)
++}
++
++func (ev *evaluator) evalWithMetadata(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
++	if ev.mqeMetadata == nil {
++		ev.mqeMetadata = &mqeMetadataState{
++			series:   make(map[parser.Expr][]labels.Labels),
++			matrices: make(map[parser.Expr]Matrix),
++		}
++		defer func() { ev.mqeMetadata = nil }()
++	}
++	result, warnings := ev.evalNode(ctx, expr)
++	if mat, ok := result.(Matrix); ok {
++		if !ev.mqeNeedsMetadata(expr, mat) {
++			ev.mqeMetadata.matrices[expr] = mat
++			return result, warnings
++		}
++		if metadata, known := ev.mqeSeriesMetadata(expr, mat); known {
++			ev.mqeMetadata.series[expr] = metadata
++			ev.mqeMetadata.matrices[expr] = mat
++			if len(mat) > 1 {
++				positions := make(map[string]int, len(mat))
++				for i, s := range mat {
++					positions[string(s.Metric.Bytes(nil))] = i
++				}
++				ordered := make(Matrix, 0, len(mat))
++				for _, ls := range metadata {
++					key := string(ls.Bytes(nil))
++					if i, exists := positions[key]; exists {
++						ordered = append(ordered, mat[i])
++						delete(positions, key)
++					}
++				}
++				if len(ordered) == len(mat) {
++					copy(mat, ordered)
++				}
++			}
++		} else {
++			delete(ev.mqeMetadata.matrices, expr)
++		}
++	}
++	return result, warnings
++}
++
++func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+ 	// This is the top-level evaluation method.
+ 	// Thus, we check for timeout/cancellation here.
+ 	if err := contextDone(ctx, "expression evaluation"); err != nil {
+@@ -2262,6 +2445,9 @@
+ 		return result, warnings
+ 
+ 	case *parser.Call:
++		if ev.strictCompatibility && ev.mqeMetadata == nil && ev.startTimestamp == ev.endTimestamp && (e.Func.Name == "sort" || e.Func.Name == "sort_desc") {
++			return ev.evalWithMetadata(ctx, expr)
++		}
+ 		call := FunctionCalls[e.Func.Name]
+ 		if e.Func.Name == "timestamp" || e.Func.Name == "start_timestamp" {
+ 			// Matrix evaluation always returns the evaluation time,
+@@ -2307,9 +2493,9 @@
+ 		// Special handling for functions that work on series not samples.
+ 		switch e.Func.Name {
+ 		case "label_replace":
+-			return ev.evalLabelReplace(ctx, e.Args)
++			return ev.evalLabelReplace(ctx, e)
+ 		case "label_join":
+-			return ev.evalLabelJoin(ctx, e.Args)
++			return ev.evalLabelJoin(ctx, e)
+ 		case "info":
+ 			return ev.evalInfo(ctx, e.Args)
+ 		}
+@@ -2327,6 +2513,10 @@
+ 		if !matrixArg {
+ 			// Does not have a matrix argument.
+ 			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++				if ev.strictCompatibility && ev.startTimestamp == ev.endTimestamp && (e.Func.Name == "sort" || e.Func.Name == "sort_desc") {
++					vec, annos := ev.mqeSort(e, v[0], call, enh)
++					return vec, warnings.Merge(annos)
++				}
+ 				vec, annos := call(v, nil, e.Args, enh)
+ 				return vec, warnings.Merge(annos)
+ 			}, e.Args...)
+@@ -2381,7 +2571,7 @@
+ 		var histograms []HPoint
+ 		var prevSS *Series
+ 		inMatrix := make(Matrix, 1)
+-		enh := &EvalNodeHelper{Out: make(Vector, 0, 1), enableDelayedNameRemoval: ev.enableDelayedNameRemoval}
++		enh := &EvalNodeHelper{Out: make(Vector, 0, 1), enableDelayedNameRemoval: ev.enableDelayedNameRemoval, strictCompatibility: ev.strictCompatibility}
+ 		// Process all the calls for one time series at a time.
+ 		// For anchored and smoothed selectors, we need to iterate over a
+ 		// larger range than the query range to account for the lookback delta.
+@@ -2647,7 +2837,7 @@
+ 		case lt == parser.ValueTypeVector && rt == parser.ValueTypeVector:
+ 			switch e.Op {
+ 			case parser.LAND:
+-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++				return ev.rangeEvalAndUnless(ctx, e.VectorMatching, false, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+ 					return ev.VectorAnd(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
+ 				}, e.LHS, e.RHS)
+ 			case parser.LOR:
+@@ -2655,7 +2845,7 @@
+ 					return ev.VectorOr(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
+ 				}, e.LHS, e.RHS)
+ 			case parser.LUNLESS:
+-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++				return ev.rangeEvalAndUnless(ctx, e.VectorMatching, true, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+ 					return ev.VectorUnless(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
+ 				}, e.LHS, e.RHS)
+ 			default:
+@@ -2732,6 +2922,8 @@
+ 			enableTypeAndUnitLabels:  ev.enableTypeAndUnitLabels,
+ 			useStartTimestamps:       ev.useStartTimestamps,
+ 			querier:                  ev.querier,
++			strictCompatibility:      ev.strictCompatibility,
++			mqeMetadata:              ev.mqeMetadata,
+ 		}
+ 		res, ws := newEv.eval(ctx, e.Expr)
+ 		ev.currentSamples = newEv.currentSamples
+@@ -3450,7 +3642,7 @@
+ 			fl, fr = fr, fl
+ 			hl, hr = hr, hl
+ 		}
+-		floatValue, histogramValue, keep, info, err := vectorElemBinop(op, fl, fr, hl, hr, pos)
++		floatValue, histogramValue, keep, info, err := vectorElemBinop(op, fl, fr, hl, hr, pos, ev.strictCompatibility)
+ 		if err != nil {
+ 			lastErr = err
+ 			return
+@@ -3670,7 +3862,7 @@
+ 			lf, rf = rf, lf
+ 			lh, rh = rh, lh
+ 		}
+-		float, histogram, keep, _, err := vectorElemBinop(op, lf, rf, lh, rh, pos)
++		float, histogram, keep, _, err := vectorElemBinop(op, lf, rf, lh, rh, pos, false)
+ 		if err != nil && !errors.Is(err, annotations.PromQLWarning) {
+ 			lastErr = err
+ 			continue
+@@ -3738,7 +3930,7 @@
+ }
+ 
+ // vectorElemBinop evaluates a binary operation between two Vector elements.
+-func vectorElemBinop(op parser.ItemType, lhs, rhs float64, hlhs, hrhs *histogram.FloatHistogram, pos posrange.PositionRange) (res float64, resH *histogram.FloatHistogram, keep bool, info, err error) {
++func vectorElemBinop(op parser.ItemType, lhs, rhs float64, hlhs, hrhs *histogram.FloatHistogram, pos posrange.PositionRange, strict bool) (res float64, resH *histogram.FloatHistogram, keep bool, info, err error) {
+ 	switch {
+ 	case hlhs == nil && hrhs == nil:
+ 		{
+@@ -3803,7 +3995,7 @@
+ 		{
+ 			switch op {
+ 			case parser.ADD:
+-				res, counterResetCollision, nhcbBoundsReconciled, err := hlhs.Copy().Add(hrhs)
++				res, counterResetCollision, nhcbBoundsReconciled, err := histogramAdd(hlhs.Copy(), hrhs, strict)
+ 				if err != nil {
+ 					return 0, nil, false, nil, err
+ 				}
+@@ -3815,7 +4007,7 @@
+ 				}
+ 				return 0, res.Compact(0), true, info, err
+ 			case parser.SUB:
+-				res, counterResetCollision, nhcbBoundsReconciled, err := hlhs.Copy().Sub(hrhs)
++				res, counterResetCollision, nhcbBoundsReconciled, err := histogramSub(hlhs.Copy(), hrhs, strict)
+ 				if err != nil {
+ 					return 0, nil, false, nil, err
+ 				}
+@@ -3969,7 +4161,11 @@
+ 					case histogram.NotCounterReset:
+ 						group.notCounterResetSeen = true
+ 					}
+-					group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramValue.KahanAdd(h, group.histogramKahanC)
++					if ev.strictCompatibility {
++						group.histogramValue, _, nhcbBoundsReconciled, err = histogramAdd(group.histogramValue, h, true)
++					} else {
++						group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramValue.KahanAdd(h, group.histogramKahanC)
++					}
+ 					if err != nil {
+ 						handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
+ 						group.incompatibleHistograms = true
+@@ -4024,37 +4220,46 @@
+ 					case histogram.NotCounterReset:
+ 						group.notCounterResetSeen = true
+ 					}
+-					if !group.histogramIncrementalMean {
+-						v := group.histogramValue.Copy()
+-						var c *histogram.FloatHistogram
++					if ev.strictCompatibility {
++						contribution := h.Copy()
++						_, _, nhcbBoundsReconciled, err = histogramSub(contribution, group.histogramValue, true)
++						if err == nil {
++							contribution.Div(group.groupCount)
++							group.histogramValue, _, _, err = group.histogramValue.Add(contribution)
++						}
++					} else {
++						if !group.histogramIncrementalMean {
++							v := group.histogramValue.Copy()
++							var c *histogram.FloatHistogram
++							if group.histogramKahanC != nil {
++								c = group.histogramKahanC.Copy()
++							}
++							c, _, nhcbBoundsReconciled, err = v.KahanAdd(h, c)
++							if err != nil {
++								handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
++								group.incompatibleHistograms = true
++								continue
++							}
++							if nhcbBoundsReconciled {
++								annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
++							}
++							if !v.HasOverflow() {
++								group.histogramValue, group.histogramKahanC = v, c
++								break
++							}
++							group.histogramIncrementalMean = true
++							group.histogramMean = group.histogramValue.Copy().Div(group.groupCount - 1)
++							if group.histogramKahanC != nil {
++								group.histogramKahanC.Div(group.groupCount - 1)
++							}
++						}
++						q := (group.groupCount - 1) / group.groupCount
+ 						if group.histogramKahanC != nil {
+-							c = group.histogramKahanC.Copy()
++							group.histogramKahanC.Mul(q)
+ 						}
+-						c, _, nhcbBoundsReconciled, err = v.KahanAdd(h, c)
+-						if err != nil {
+-							handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
+-							group.incompatibleHistograms = true
+-							continue
+-						}
+-						if nhcbBoundsReconciled {
+-							annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
+-						}
+-						if !v.HasOverflow() {
+-							group.histogramValue, group.histogramKahanC = v, c
+-							break
+-						}
+-						group.histogramIncrementalMean = true
+-						group.histogramMean = group.histogramValue.Copy().Div(group.groupCount - 1)
+-						if group.histogramKahanC != nil {
+-							group.histogramKahanC.Div(group.groupCount - 1)
+-						}
++						toAdd := h.Copy().Div(group.groupCount)
++						group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramMean.Mul(q).KahanAdd(toAdd, group.histogramKahanC)
+ 					}
+-					q := (group.groupCount - 1) / group.groupCount
+-					if group.histogramKahanC != nil {
+-						group.histogramKahanC.Mul(q)
+-					}
+-					toAdd := h.Copy().Div(group.groupCount)
+-					group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramMean.Mul(q).KahanAdd(toAdd, group.histogramKahanC)
+ 					if err != nil {
+ 						handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
+ 						group.incompatibleHistograms = true
+@@ -4085,12 +4290,24 @@
+ 					group.floatMean = group.floatValue / (group.groupCount - 1)
+ 					group.floatKahanC /= group.groupCount - 1
+ 				}
+-				q := (group.groupCount - 1) / group.groupCount
+-				group.floatMean, group.floatKahanC = kahansum.Inc(
+-					f/group.groupCount,
+-					q*group.floatMean,
+-					q*group.floatKahanC,
+-				)
++				if ev.strictCompatibility {
++					if math.IsInf(group.floatMean, 0) && (math.IsInf(f, 0) && (group.floatMean > 0) == (f > 0) || !math.IsInf(f, 0) && !math.IsNaN(f)) {
++						break
++					}
++					group.floatMean, group.floatKahanC = kahansum.Inc(
++						f/group.groupCount-(group.floatMean+group.floatKahanC)/group.groupCount,
++						group.floatMean,
++						group.floatKahanC,
++					)
++				} else {
++					q := (group.groupCount - 1) / group.groupCount
++					group.floatMean, group.floatKahanC = kahansum.Inc(
++						f/group.groupCount,
++						q*group.floatMean,
++						q*group.floatKahanC,
++					)
++				}
++
+ 			}
+ 
+ 		case parser.GROUP:
+@@ -4161,27 +4378,33 @@
+ 			case aggr.incompatibleHistograms:
+ 				continue
+ 			case aggr.hasHistogram:
+-				if aggr.histogramIncrementalMean {
+-					if aggr.histogramKahanC != nil {
+-						aggr.histogramValue, _, _, _ = aggr.histogramMean.Add(aggr.histogramKahanC)
+-						// Add can theoretically return ErrHistogramsIncompatibleSchema, but at
+-						// this stage errors should not occur if earlier KahanAdd calls succeeded.
++				if !ev.strictCompatibility {
++					if aggr.histogramIncrementalMean {
++						if aggr.histogramKahanC != nil {
++							aggr.histogramValue, _, _, _ = aggr.histogramMean.Add(aggr.histogramKahanC)
++							// Add can theoretically return ErrHistogramsIncompatibleSchema, but at
++							// this stage errors should not occur if earlier KahanAdd calls succeeded.
++						} else {
++							aggr.histogramValue = aggr.histogramMean
++						}
+ 					} else {
+-						aggr.histogramValue = aggr.histogramMean
+-					}
+-				} else {
+-					aggr.histogramValue.Div(aggr.groupCount)
+-					if aggr.histogramKahanC != nil {
+-						aggr.histogramValue, _, _, _ = aggr.histogramValue.Add(aggr.histogramKahanC.Div(aggr.groupCount))
+-						// Add can theoretically return ErrHistogramsIncompatibleSchema, but at
+-						// this stage errors should not occur if earlier KahanAdd calls succeeded.
++						aggr.histogramValue.Div(aggr.groupCount)
++						if aggr.histogramKahanC != nil {
++							aggr.histogramValue, _, _, _ = aggr.histogramValue.Add(aggr.histogramKahanC.Div(aggr.groupCount))
++							// Add can theoretically return ErrHistogramsIncompatibleSchema, but at
++							// this stage errors should not occur if earlier KahanAdd calls succeeded.
++						}
+ 					}
+ 				}
+ 				aggr.histogramValue = aggr.histogramValue.Compact(0)
+ 			case aggr.floatIncrementalMean:
+ 				aggr.floatValue = aggr.floatMean + aggr.floatKahanC
+ 			default:
+-				aggr.floatValue = aggr.floatValue/aggr.groupCount + aggr.floatKahanC/aggr.groupCount
++				if ev.strictCompatibility {
++					aggr.floatValue = (aggr.floatValue + aggr.floatKahanC) / aggr.groupCount
++				} else {
++					aggr.floatValue = aggr.floatValue/aggr.groupCount + aggr.floatKahanC/aggr.groupCount
++				}
+ 			}
+ 
+ 		case parser.COUNT:
+@@ -4206,10 +4429,8 @@
+ 			case aggr.incompatibleHistograms:
+ 				continue
+ 			case aggr.hasHistogram:
+-				if aggr.histogramKahanC != nil {
++				if !ev.strictCompatibility && aggr.histogramKahanC != nil {
+ 					aggr.histogramValue, _, _, _ = aggr.histogramValue.Add(aggr.histogramKahanC)
+-					// Add can theoretically return ErrHistogramsIncompatibleSchema, but at
+-					// this stage errors should not occur if earlier KahanAdd calls succeeded.
+ 				}
+ 				aggr.histogramValue.Compact(0)
+ 			default:
+@@ -4641,6 +4862,8 @@
+ 	pos := e.Expr.PositionRange()
+ 	if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
+ 		annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(metricName, pos))
++	} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
++		annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(metricName, pos))
+ 	}
+ }
+ 
+@@ -4653,7 +4876,7 @@
+ 		return annotations.New().Add(err)
+ 	}
+ 	// TODO(NeerajGartia21): Test the exact annotation output once the testing framework can do so.
+-	if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
++	if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) || errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
+ 		op := parser.ItemTypeStr[e.Op]
+ 		pos := e.PositionRange()
+ 		return annotations.New().Add(annotations.NewIncompatibleBucketLayoutInBinOpWarning(op, pos))
+@@ -5194,3 +5417,424 @@
+ 	ev.errorf("found duplicate series for the match group %s on the %s side of the operation at timestamp %s: %s and %s",
+ 		group.String(), side, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), first.Metric.String(), second.Metric.String())
+ }
++
++// MQE resolves AND/UNLESS headers before reading either operand's samples.
++// Operations whose headers require sample values retain the evaluator fallback.
++func (ev *evaluator) mqePreflightMetadata(ctx context.Context, expr parser.Expr) ([]labels.Labels, bool, annotations.Annotations, error) {
++	if metadata, ok := ev.mqeMetadata.series[expr]; ok {
++		return metadata, true, nil, nil
++	}
++	var children []parser.Expr
++	switch e := expr.(type) {
++	case *parser.VectorSelector, *parser.MatrixSelector:
++		warnings, err := checkAndExpandSeriesSet(ctx, expr)
++		if err != nil {
++			return nil, false, warnings, fmt.Errorf("expanding series: %w", err)
++		}
++		metadata, known := ev.mqeExprMetadata(expr)
++		if known {
++			ev.mqeMetadata.series[expr] = metadata
++		}
++		return metadata, known, warnings, nil
++	case *parser.ParenExpr:
++		children = []parser.Expr{e.Expr}
++	case *parser.StepInvariantExpr:
++		children = []parser.Expr{e.Expr}
++	case *parser.UnaryExpr:
++		children = []parser.Expr{e.Expr}
++	case *parser.AggregateExpr:
++		if e.Op == parser.COUNT_VALUES || e.Op == parser.TOPK || e.Op == parser.BOTTOMK || e.Param != nil && !mqeConstantScalar(e.Param) {
++			return nil, false, nil, nil
++		}
++		children = []parser.Expr{e.Expr}
++	case *parser.BinaryExpr:
++		for _, child := range []parser.Expr{e.LHS, e.RHS} {
++			if child.Type() == parser.ValueTypeScalar {
++				if !mqeConstantScalar(child) {
++					return nil, false, nil, nil
++				}
++			} else {
++				children = append(children, child)
++			}
++		}
++	case *parser.Call:
++		// These MQE definitions only transform input labels in SeriesMetadata.
++		switch e.Func.Name {
++		case "rate", "increase", "delta", "irate", "idelta", "changes", "resets", "deriv", "predict_linear",
++			"avg_over_time", "sum_over_time", "min_over_time", "max_over_time", "count_over_time", "present_over_time",
++			"first_over_time", "last_over_time", "stddev_over_time", "stdvar_over_time", "quantile_over_time", "mad_over_time",
++			"abs", "acos", "acosh", "asin", "asinh", "atan", "atanh", "ceil", "cos", "cosh", "exp", "floor",
++			"ln", "log10", "log2", "sin", "sinh", "sqrt", "tan", "tanh", "deg", "rad", "sgn", "timestamp":
++		default:
++			return nil, false, nil, nil
++		}
++		for _, arg := range e.Args {
++			if arg.Type() == parser.ValueTypeScalar {
++				if !mqeConstantScalar(arg) {
++					return nil, false, nil, nil
++				}
++			} else {
++				children = append(children, arg)
++			}
++		}
++	default:
++		return nil, false, nil, nil
++	}
++	var warnings annotations.Annotations
++	for i, child := range children {
++		metadata, known, ws, err := ev.mqePreflightMetadata(ctx, child)
++		warnings.Merge(ws)
++		if err != nil || !known {
++			return nil, false, warnings, err
++		}
++		if e, ok := expr.(*parser.BinaryExpr); ok && i == 0 && len(metadata) == 0 && (e.Op == parser.LAND || e.Op == parser.LUNLESS) {
++			ev.mqeMetadata.series[expr] = nil
++			return nil, true, warnings, nil
++		}
++	}
++	metadata, known := ev.mqeSeriesMetadata(expr, nil)
++	if known {
++		ev.mqeMetadata.series[expr] = metadata
++	}
++	return metadata, known, warnings, nil
++}
++
++func mqeConstantScalar(expr parser.Expr) bool {
++	switch e := expr.(type) {
++	case *parser.NumberLiteral:
++		return true
++	case *parser.ParenExpr:
++		return mqeConstantScalar(e.Expr)
++	case *parser.StepInvariantExpr:
++		return mqeConstantScalar(e.Expr)
++	case *parser.UnaryExpr:
++		return mqeConstantScalar(e.Expr)
++	case *parser.BinaryExpr:
++		return mqeConstantScalar(e.LHS) && mqeConstantScalar(e.RHS)
++	}
++	return false
++}
++
++// Avoid materializing metadata when every selected series produced samples and
++// the existing evaluator already preserves MQE's intermediate order.
++func (ev *evaluator) mqeNeedsMetadata(expr parser.Expr, mat Matrix) bool {
++	changed := func(child parser.Expr) bool {
++		_, explicit := ev.mqeMetadata.series[child]
++		_, complete := ev.mqeMetadata.matrices[child]
++		return explicit || !complete
++	}
++	switch e := expr.(type) {
++	case *parser.VectorSelector:
++		return len(mat) != len(e.Series)
++	case *parser.AggregateExpr:
++		return len(mat) == 0 || changed(e.Expr) || (e.Op == parser.TOPK || e.Op == parser.BOTTOMK) && ev.startTimestamp != ev.endTimestamp
++	case *parser.BinaryExpr:
++		return len(mat) == 0 || changed(e.LHS) || changed(e.RHS) || ev.startTimestamp != ev.endTimestamp || e.VectorMatching != nil || e.Op.IsComparisonOperator() && !e.ReturnBool
++	case *parser.Call:
++		for _, arg := range e.Args {
++			if (arg.Type() == parser.ValueTypeVector || arg.Type() == parser.ValueTypeMatrix) && (changed(arg) || len(mat) != len(ev.mqeMetadata.matrices[arg])) {
++				return true
++			}
++		}
++		return ev.startTimestamp != ev.endTimestamp
++	case *parser.ParenExpr:
++		return changed(e.Expr)
++	case *parser.StepInvariantExpr:
++		return changed(e.Expr)
++	case *parser.UnaryExpr:
++		return changed(e.Expr)
++	}
++	return false
++}
++
++// MQE orders intermediate series using all metadata, including series with no
++// samples at the evaluation time. Keep those labels separate from sample storage.
++func (ev *evaluator) mqeExprMetadata(expr parser.Expr) ([]labels.Labels, bool) {
++	if metadata, ok := ev.mqeMetadata.series[expr]; ok {
++		return metadata, true
++	}
++	if mat, ok := ev.mqeMetadata.matrices[expr]; ok {
++		metadata := make([]labels.Labels, len(mat))
++		for i, s := range mat {
++			metadata[i] = s.Metric
++		}
++		return metadata, true
++	}
++	switch e := expr.(type) {
++	case *parser.VectorSelector:
++		if _, unknown := ev.mqeMetadata.unknownSubqueries[e]; unknown {
++			return nil, false
++		}
++		metadata := make([]labels.Labels, len(e.Series))
++		for i, s := range e.Series {
++			metadata[i] = s.Labels()
++		}
++		return metadata, true
++	case *parser.MatrixSelector:
++		return ev.mqeExprMetadata(e.VectorSelector)
++	case *parser.ParenExpr:
++		return ev.mqeExprMetadata(e.Expr)
++	case *parser.StepInvariantExpr:
++		return ev.mqeExprMetadata(e.Expr)
++	}
++	return nil, false
++}
++
++func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.Labels, bool) {
++	actual := func() ([]labels.Labels, bool) {
++		metadata := make([]labels.Labels, len(mat))
++		for i, s := range mat {
++			metadata[i] = s.Metric
++		}
++		return metadata, true
++	}
++	switch e := expr.(type) {
++	case *parser.VectorSelector, *parser.MatrixSelector, *parser.ParenExpr, *parser.StepInvariantExpr:
++		return ev.mqeExprMetadata(expr)
++	case *parser.AggregateExpr:
++		if e.Op == parser.COUNT_VALUES || (e.Op == parser.TOPK || e.Op == parser.BOTTOMK) && ev.startTimestamp == ev.endTimestamp {
++			return actual()
++		}
++		inner, known := ev.mqeExprMetadata(e.Expr)
++		if !known {
++			return nil, false
++		}
++		if e.Op == parser.TOPK || e.Op == parser.BOTTOMK {
++			last := make(map[string]int, len(inner))
++			enh := &EvalNodeHelper{}
++			for i, ls := range inner {
++				group := generateGroupingLabels(enh, ls, e.Without, e.Grouping)
++				last[string(group.Bytes(nil))] = i
++			}
++			metadata := slices.Clone(inner)
++			slices.SortStableFunc(metadata, func(a, b labels.Labels) int {
++				aGroup := generateGroupingLabels(enh, a, e.Without, e.Grouping)
++				bGroup := generateGroupingLabels(enh, b, e.Without, e.Grouping)
++				return last[string(aGroup.Bytes(nil))] - last[string(bGroup.Bytes(nil))]
++			})
++			return metadata, true
++		}
++		seen := make(map[string]bool, len(inner))
++		metadata := make([]labels.Labels, 0, len(inner))
++		enh := &EvalNodeHelper{}
++		for i := len(inner) - 1; i >= 0; i-- {
++			ls := generateGroupingLabels(enh, inner[i], e.Without, e.Grouping)
++			key := ls.String()
++			if !seen[key] {
++				seen[key] = true
++				metadata = append(metadata, ls)
++			}
++		}
++		slices.Reverse(metadata)
++		return metadata, true
++	case *parser.BinaryExpr:
++		if e.LHS.Type() == parser.ValueTypeScalar || e.RHS.Type() == parser.ValueTypeScalar {
++			vector := e.LHS
++			if vector.Type() == parser.ValueTypeScalar {
++				vector = e.RHS
++			}
++			inner, known := ev.mqeExprMetadata(vector)
++			if !known {
++				return nil, false
++			}
++			metadata := slices.Clone(inner)
++			if changesMetricSchema(e.Op) || e.ReturnBool {
++				for i := range metadata {
++					metadata[i] = metadata[i].DropReserved(schema.IsMetadataLabel)
++				}
++			}
++			return metadata, true
++		}
++		left, leftKnown := ev.mqeExprMetadata(e.LHS)
++		right, rightKnown := ev.mqeExprMetadata(e.RHS)
++		if !leftKnown || !rightKnown {
++			return nil, false
++		}
++		return mqeBinaryMetadata(e, left, right), true
++	case *parser.Call:
++		if metadata, ok := ev.mqeMetadata.series[e]; ok {
++			return metadata, true
++		}
++		if e.Func.Name == "sort" || e.Func.Name == "sort_desc" || e.Func.Name == "sort_by_label" || e.Func.Name == "sort_by_label_desc" {
++			return actual()
++		}
++		for _, arg := range e.Args {
++			if arg.Type() != parser.ValueTypeVector && arg.Type() != parser.ValueTypeMatrix {
++				continue
++			}
++			inner, known := ev.mqeExprMetadata(arg)
++			if !known || e.Func.Name == "label_replace" || e.Func.Name == "label_join" || e.Func.Name == "histogram_quantile" || e.Func.Name == "absent" || e.Func.Name == "absent_over_time" {
++				return nil, false
++			}
++			metadata := slices.Clone(inner)
++			if e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time" {
++				for i := range metadata {
++					metadata[i] = metadata[i].DropReserved(schema.IsMetadataLabel)
++				}
++			}
++			return metadata, true
++		}
++		return actual()
++	case *parser.UnaryExpr:
++		inner, known := ev.mqeExprMetadata(e.Expr)
++		if !known {
++			return nil, false
++		}
++		metadata := slices.Clone(inner)
++		if e.Op == parser.SUB {
++			for i := range metadata {
++				metadata[i] = metadata[i].DropReserved(schema.IsMetadataLabel)
++			}
++		}
++		return metadata, true
++	}
++	return actual()
++}
++
++func mqeBinaryMetadata(e *parser.BinaryExpr, left, right []labels.Labels) []labels.Labels {
++	matching := e.VectorMatching
++	names := slices.Clone(matching.MatchingLabels)
++	if !matching.On {
++		names = append(names, labels.MetricName)
++	}
++	slices.Sort(names)
++	key := func(ls labels.Labels) string {
++		if matching.On {
++			return string(ls.BytesWithLabels(nil, names...))
++		}
++		return string(ls.BytesWithoutLabels(nil, names...))
++	}
++	if e.Op == parser.LOR {
++		lastLeft := make(map[string]int, len(left))
++		for i, ls := range left {
++			lastLeft[key(ls)] = i
++		}
++		metadata := make([]labels.Labels, 0, len(left)+len(right))
++		nextLeft := 0
++		for _, ls := range right {
++			if last, exists := lastLeft[key(ls)]; exists && last >= nextLeft {
++				metadata = append(metadata, left[nextLeft:last+1]...)
++				nextLeft = last + 1
++			}
++			metadata = append(metadata, ls)
++		}
++		metadata = append(metadata, left[nextLeft:]...)
++		// DeduplicateAndMerge emits identical label sets after their last input.
++		seen := make(map[string]bool, len(metadata))
++		out := make([]labels.Labels, 0, len(metadata))
++		for i := len(metadata) - 1; i >= 0; i-- {
++			k := string(metadata[i].Bytes(nil))
++			if !seen[k] {
++				seen[k] = true
++				out = append(out, metadata[i])
++			}
++		}
++		slices.Reverse(out)
++		return out
++	}
++	if e.Op.IsSetOperator() {
++		rightKeys := make(map[string]bool, len(right))
++		for _, ls := range right {
++			rightKeys[key(ls)] = true
++		}
++		var metadata []labels.Labels
++		for _, ls := range left {
++			if e.Op != parser.LAND || rightKeys[key(ls)] {
++				metadata = append(metadata, ls)
++			}
++		}
++		return metadata
++	}
++	many, one := left, right
++	if matching.Card == parser.CardOneToMany {
++		many, one = right, left
++	}
++	oneGroups := make(map[string][]int, len(one))
++	for i, ls := range one {
++		k := key(ls)
++		oneGroups[k] = append(oneGroups[k], i)
++	}
++	type output struct {
++		metric    labels.Labels
++		many, one int
++	}
++	outputs := make([]output, 0, len(many))
++	indices := make(map[string]int, len(many))
++	enh := &EvalNodeHelper{}
++	for i, ls := range many {
++		for _, j := range oneGroups[key(ls)] {
++			metric := computeResultMetric(ls, one[j], e.Op, matching, e.ReturnBool, enh)
++			k := metric.String()
++			if idx, exists := indices[k]; exists {
++				outputs[idx].many = max(outputs[idx].many, i)
++				outputs[idx].one = max(outputs[idx].one, j)
++			} else {
++				indices[k] = len(outputs)
++				outputs = append(outputs, output{metric, i, j})
++			}
++		}
++	}
++	favourOne := matching.Card == parser.CardOneToOne && len(left) < len(right)
++	slices.SortFunc(outputs, func(a, b output) int {
++		if favourOne {
++			if a.one != b.one {
++				return a.one - b.one
++			}
++			return a.many - b.many
++		}
++		if a.many != b.many {
++			return a.many - b.many
++		}
++		return a.one - b.one
++	})
++	metadata := make([]labels.Labels, len(outputs))
++	for i, out := range outputs {
++		metadata[i] = out.metric
++	}
++	return metadata
++}
++
++// Sort includes MQE's empty metadata entries as zero-valued sort keys, then
++// removes them from the sample result while retaining the complete header order.
++func (ev *evaluator) mqeSort(expr *parser.Call, input Vector, call FunctionCall, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++	floats := 0
++	for _, s := range input {
++		if s.H == nil {
++			floats++
++		}
++	}
++	if mat, complete := ev.mqeMetadata.matrices[expr.Args[0]]; complete && len(mat) == floats {
++		if _, explicit := ev.mqeMetadata.series[expr.Args[0]]; !explicit {
++			return call([]Vector{input}, nil, expr.Args, enh)
++		}
++	}
++	metadata, known := ev.mqeExprMetadata(expr.Args[0])
++	if !known || len(metadata) == floats {
++		return call([]Vector{input}, nil, expr.Args, enh)
++	}
++	present := make(map[string]Sample, floats)
++	for _, s := range input {
++		if s.H == nil {
++			present[string(s.Metric.Bytes(nil))] = s
++		}
++	}
++	complete := make(Vector, 0, len(metadata))
++	for _, ls := range metadata {
++		s, ok := present[string(ls.Bytes(nil))]
++		if !ok {
++			s = Sample{Metric: ls}
++		}
++		complete = append(complete, s)
++	}
++	ordered, warnings := call([]Vector{complete}, nil, expr.Args, enh)
++	headers := make([]labels.Labels, 0, len(ordered))
++	output := ordered[:0]
++	for _, s := range ordered {
++		headers = append(headers, s.Metric)
++		if _, ok := present[string(s.Metric.Bytes(nil))]; ok {
++			output = append(output, s)
++		}
++	}
++	ev.mqeMetadata.series[expr] = headers
++	return output, warnings
++}
+diff --git a/vendor/github.com/prometheus/prometheus/promql/functions.go b/vendor/github.com/prometheus/prometheus/promql/functions.go
+--- a/vendor/github.com/prometheus/prometheus/promql/functions.go
++++ b/vendor/github.com/prometheus/prometheus/promql/functions.go
+@@ -498,7 +498,7 @@
+ 		}
+ 		if len(samples.Histograms) > 1 {
+ 			resultHistogram, newAnnos = histogramRate(samples.Histograms, startTimestamps, isCounter,
+-				samples.Metric, args[0].PositionRange())
++				samples.Metric, args[0].PositionRange(), enh.strictCompatibility)
+ 			annos.Merge(newAnnos)
+ 			if resultHistogram == nil {
+ 				// The histograms are not compatible with each other.
+@@ -643,6 +643,7 @@
+ 	isCounter bool,
+ 	labels labels.Labels,
+ 	pos posrange.PositionRange,
++	strict bool,
+ ) (*histogram.FloatHistogram, annotations.Annotations) {
+ 	var (
+ 		prev               = points[0].H
+@@ -655,9 +656,7 @@
+ 		return nil, annos.Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
+ 	}
+ 
+-	// We check for gauge type histograms in the loop below, but the loop
+-	// below does not run on the first and last point, so check the first
+-	// and last point now.
++	// Check the first and last point before subtracting them.
+ 	if isCounter && (prev.CounterResetHint == histogram.GaugeType || last.CounterResetHint == histogram.GaugeType) {
+ 		// TODO(start-timestamps): for delta histograms, we plan to use Gauge counter reset hint,
+ 		// while the reset will be indicated via a start timestamp. This will be an expected usage pattern,
+@@ -671,7 +670,7 @@
+ 	// bucket layout of the 1st sample because we do not need to look at it.
+ 	if isCounter {
+ 		second := points[1].H
+-		if second != nil && (len(startTimestamps) > 1 && isStartTimestampReset(startTimestamps[0], points[0].T, startTimestamps[1], points[1].T) || second.DetectReset(prev)) {
++		if second != nil && (len(startTimestamps) > 1 && isStartTimestampReset(startTimestamps[0], points[0].T, startTimestamps[1], points[1].T) || histogramReset(second, prev, strict)) {
+ 			prev = &histogram.FloatHistogram{}
+ 			prev.Schema = second.Schema
+ 			prev.CustomValues = second.CustomValues
+@@ -683,37 +682,40 @@
+ 		return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+ 	}
+ 
+-	// First iteration to find out two things:
+-	// - What's the smallest relevant schema?
+-	// - Are all data points histograms?
+ 	minSchema := min(last.Schema, prev.Schema)
+-	for _, currPoint := range points[1 : len(points)-1] {
+-		curr := currPoint.H
+-		if curr == nil {
+-			return nil, annotations.New().Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
+-		}
+-		if !isCounter {
+-			continue
+-		}
+-		if curr.CounterResetHint == histogram.GaugeType {
+-			annos.Add(annotations.NewNativeHistogramNotCounterWarning(getMetricName(labels), pos))
+-		}
+-		if curr.Schema < minSchema {
+-			minSchema = curr.Schema
+-		}
+-		if curr.UsesCustomBuckets() != usingCustomBuckets {
+-			return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+-		}
+-	}
+-
++	if !strict {
++		for _, currPoint := range points[1 : len(points)-1] {
++			curr := currPoint.H
++			if curr == nil {
++				return nil, annotations.New().Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
++			}
++			if !isCounter {
++				continue
++			}
++			if curr.CounterResetHint == histogram.GaugeType {
++				annos.Add(annotations.NewNativeHistogramNotCounterWarning(getMetricName(labels), pos))
++			}
++			if curr.Schema < minSchema {
++				minSchema = curr.Schema
++			}
++			if curr.UsesCustomBuckets() != usingCustomBuckets {
++				return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
++			}
++		}
++	}
+ 	h := last.CopyToSchema(minSchema)
+ 	// This subtraction may deliberately include conflicting counter resets.
+ 	// Counter resets are treated explicitly in this function, so the
+ 	// information about conflicting counter resets is ignored here.
+-	_, _, nhcbBoundsReconciled, err := h.Sub(prev)
++	_, _, nhcbBoundsReconciled, err := histogramSub(h, prev, strict)
+ 	if err != nil {
+ 		if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
+-			return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
++			if !strict {
++				annos = nil
++			}
++			return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
++		} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
++			return nil, annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(labels), pos))
+ 		}
+ 	}
+ 	if nhcbBoundsReconciled {
+@@ -721,10 +723,12 @@
+ 	}
+ 
+ 	if isCounter {
+-		// Second iteration to deal with counter resets.
+ 		var overlapDetected bool
+ 		for i, currPoint := range points[1:] {
+ 			curr := currPoint.H
++			if strict && curr == nil {
++				return nil, annos.Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
++			}
+ 			// Warn once per series if start timestamp overlap detected.
+ 			if !overlapDetected && i+1 < len(startTimestamps) {
+ 				if checkStartTimeOverlap(startTimestamps[i], points[i].T, startTimestamps[i+1]) {
+@@ -734,24 +738,43 @@
+ 				}
+ 			}
+ 			// Check start timestamps first since it's potentially cheaper.
+-			if i+1 < len(startTimestamps) && isStartTimestampReset(startTimestamps[i], points[i].T, startTimestamps[i+1], currPoint.T) || curr.DetectReset(prev) {
++			if i+1 < len(startTimestamps) && isStartTimestampReset(startTimestamps[i], points[i].T, startTimestamps[i+1], currPoint.T) || histogramReset(curr, prev, strict) {
+ 				// Counter reset conflict ignored here for the same reason as above.
+-				_, _, nhcbBoundsReconciled, err := h.Add(prev)
++				_, _, nhcbBoundsReconciled, err := histogramAdd(h, prev, strict)
+ 				if err != nil {
+ 					if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
+-						return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
++						if !strict {
++							annos = nil
++						}
++						return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
++					} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
++						return nil, annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(labels), pos))
+ 					}
+ 				}
+ 				if nhcbBoundsReconciled {
+ 					annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(pos, annotations.HistogramAdd))
+ 				}
+ 			}
++			if strict {
++				if curr.UsesCustomBuckets() != usingCustomBuckets {
++					return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
++				}
++				if curr.Schema < minSchema {
++					minSchema = curr.Schema
++				}
++				if curr.CounterResetHint == histogram.GaugeType {
++					annos.Add(annotations.NewNativeHistogramNotCounterWarning(getMetricName(labels), pos))
++				}
++			}
+ 			prev = curr
+ 		}
+ 	} else if points[0].H.CounterResetHint != histogram.GaugeType || points[len(points)-1].H.CounterResetHint != histogram.GaugeType {
+ 		annos.Add(annotations.NewNativeHistogramNotGaugeWarning(getMetricName(labels), pos))
+ 	}
+ 
++	if strict && h.Schema != minSchema {
++		h = h.CopyToSchema(minSchema)
++	}
+ 	h.CounterResetHint = histogram.GaugeType
+ 	return h.Compact(0), annos
+ }
+@@ -921,14 +944,16 @@
+ 		if !isRate && (ss[1].H.CounterResetHint != histogram.GaugeType || ss[0].H.CounterResetHint != histogram.GaugeType) {
+ 			annos.Add(annotations.NewNativeHistogramNotGaugeWarning(getMetricName(samples.Metric), args.PositionRange()))
+ 		}
+-		if !isRate || (!isStartTimestampReset(ss[0].ST, ss[0].T, ss[1].ST, ss[1].T) && !ss[1].H.DetectReset(ss[0].H)) {
++		if !isRate || (!isStartTimestampReset(ss[0].ST, ss[0].T, ss[1].ST, ss[1].T) && !histogramReset(ss[1].H, ss[0].H, enh.strictCompatibility)) {
+ 			// This subtraction may deliberately include conflicting
+ 			// counter resets. Counter resets are treated explicitly
+ 			// in this function, so the information about
+ 			// conflicting counter resets is ignored here.
+-			_, _, nhcbBoundsReconciled, err := resultSample.H.Sub(ss[0].H)
++			_, _, nhcbBoundsReconciled, err := histogramSub(resultSample.H, ss[0].H, enh.strictCompatibility)
+ 			if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
+ 				return out, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(samples.Metric), args.PositionRange()))
++			} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
++				return out, annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(samples.Metric), args.PositionRange()))
+ 			}
+ 			if nhcbBoundsReconciled {
+ 				annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(args.PositionRange(), annotations.HistogramSub))
+@@ -1043,21 +1068,50 @@
+ }
+ 
+ // === sort(node parser.ValueTypeVector) (Vector, Annotations) ===
+-func funcSort(vectorVals []Vector, _ Matrix, _ parser.Expressions, _ *EvalNodeHelper) (Vector, annotations.Annotations) {
+-	// NaN should sort to the bottom, so take descending sort with NaN first and
+-	// reverse it.
+-	byValueSorter := vectorByReverseValueHeap(filterFloats(vectorVals[0]))
+-	sort.Sort(sort.Reverse(byValueSorter))
+-	return Vector(byValueSorter), nil
++func funcSort(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++	if !enh.strictCompatibility {
++		// NaN should sort to the bottom, so take descending sort with NaN first and
++		// reverse it.
++		byValueSorter := vectorByReverseValueHeap(filterFloats(vectorVals[0]))
++		sort.Sort(sort.Reverse(byValueSorter))
++		return Vector(byValueSorter), nil
++	}
++	sorter := mqeValueSorter{vectorByValueHeap: vectorByValueHeap(filterFloats(vectorVals[0]))}
++	sort.Sort(sorter)
++	return Vector(sorter.vectorByValueHeap), nil
+ }
+ 
+ // === sortDesc(node parser.ValueTypeVector) (Vector, Annotations) ===
+-func funcSortDesc(vectorVals []Vector, _ Matrix, _ parser.Expressions, _ *EvalNodeHelper) (Vector, annotations.Annotations) {
+-	// NaN should sort to the bottom, so take ascending sort with NaN first and
+-	// reverse it.
+-	byValueSorter := vectorByValueHeap(filterFloats(vectorVals[0]))
+-	sort.Sort(sort.Reverse(byValueSorter))
+-	return Vector(byValueSorter), nil
++func funcSortDesc(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++	if !enh.strictCompatibility {
++		// NaN should sort to the bottom, so take ascending sort with NaN first and
++		// reverse it.
++		byValueSorter := vectorByValueHeap(filterFloats(vectorVals[0]))
++		sort.Sort(sort.Reverse(byValueSorter))
++		return Vector(byValueSorter), nil
++	}
++	sorter := mqeValueSorter{vectorByValueHeap: vectorByValueHeap(filterFloats(vectorVals[0])), descending: true}
++	sort.Sort(sorter)
++	return Vector(sorter.vectorByValueHeap), nil
++}
++
++type mqeValueSorter struct {
++	vectorByValueHeap
++	descending bool
++}
++
++func (s mqeValueSorter) Less(i, j int) bool {
++	a, b := s.vectorByValueHeap[i].F, s.vectorByValueHeap[j].F
++	if math.IsNaN(a) {
++		return false
++	}
++	if math.IsNaN(b) {
++		return true
++	}
++	if s.descending {
++		return a > b
++	}
++	return a < b
+ }
+ 
+ // === sort_by_label(vector parser.ValueTypeVector, label parser.ValueTypeString...) (Vector, Annotations) ===
+@@ -1266,70 +1320,92 @@
+ 				}
+ 			}()
+ 
+-			var (
+-				sum                  = s.Histograms[0].H.Copy()
+-				mean, kahanC         *histogram.FloatHistogram
+-				count                = 1.
+-				incrementalMean      bool
+-				nhcbBoundsReconciled bool
+-				err                  error
+-			)
+-			trackCounterReset(sum)
+-			for i, h := range s.Histograms[1:] {
+-				trackCounterReset(h.H)
+-				count = float64(i + 2)
+-				if !incrementalMean {
+-					sumCopy := sum.Copy()
+-					var cCopy *histogram.FloatHistogram
++			if !enh.strictCompatibility {
++				var (
++					sum                  = s.Histograms[0].H.Copy()
++					mean, kahanC         *histogram.FloatHistogram
++					count                = 1.
++					incrementalMean      bool
++					nhcbBoundsReconciled bool
++					err                  error
++				)
++				trackCounterReset(sum)
++				for i, h := range s.Histograms[1:] {
++					trackCounterReset(h.H)
++					count = float64(i + 2)
++					if !incrementalMean {
++						sumCopy := sum.Copy()
++						var cCopy *histogram.FloatHistogram
++						if kahanC != nil {
++							cCopy = kahanC.Copy()
++						}
++						cCopy, _, nhcbBoundsReconciled, err = sumCopy.KahanAdd(h.H, cCopy)
++						if err != nil {
++							return sumCopy.Div(count), err
++						}
++						if nhcbBoundsReconciled {
++							nhcbBoundsReconciledSeen = true
++						}
++						if !sumCopy.HasOverflow() {
++							sum, kahanC = sumCopy, cCopy
++							continue
++						}
++						incrementalMean = true
++						mean = sum.Copy().Div(count - 1)
++						if kahanC != nil {
++							kahanC.Div(count - 1)
++						}
++					}
++					q := (count - 1) / count
+ 					if kahanC != nil {
+-						cCopy = kahanC.Copy()
++						kahanC.Mul(q)
+ 					}
+-					cCopy, _, nhcbBoundsReconciled, err = sumCopy.KahanAdd(h.H, cCopy)
++					toAdd := h.H.Copy().Div(count)
++					kahanC, _, nhcbBoundsReconciled, err = mean.Mul(q).KahanAdd(toAdd, kahanC)
+ 					if err != nil {
+-						return sumCopy.Div(count), err
++						return mean, err
+ 					}
+ 					if nhcbBoundsReconciled {
+ 						nhcbBoundsReconciledSeen = true
+ 					}
+-					if !sumCopy.HasOverflow() {
+-						sum, kahanC = sumCopy, cCopy
+-						continue
++				}
++				if incrementalMean {
++					if kahanC != nil {
++						_, _, _, err := mean.Add(kahanC)
++						return mean, err
+ 					}
+-					incrementalMean = true
+-					mean = sum.Copy().Div(count - 1)
+-					if kahanC != nil {
+-						kahanC.Div(count - 1)
+-					}
++					return mean, nil
+ 				}
+-				q := (count - 1) / count
+ 				if kahanC != nil {
+-					kahanC.Mul(q)
++					_, _, _, err := sum.Div(count).Add(kahanC.Div(count))
++					return sum, err
+ 				}
+-				toAdd := h.H.Copy().Div(count)
+-				kahanC, _, nhcbBoundsReconciled, err = mean.Mul(q).KahanAdd(toAdd, kahanC)
++				return sum.Div(count), nil
++			}
++			mean := s.Histograms[0].H.Copy()
++			trackCounterReset(mean)
++			for i, h := range s.Histograms[1:] {
++				trackCounterReset(h.H)
++				count := float64(i + 2)
++				contribution := h.H.Copy().Div(count)
++				_, _, reconciled, err := histogramSub(contribution, mean.Copy().Div(count), true)
+ 				if err != nil {
+ 					return mean, err
+ 				}
+-				if nhcbBoundsReconciled {
+-					nhcbBoundsReconciledSeen = true
+-				}
+-			}
+-			if incrementalMean {
+-				if kahanC != nil {
+-					_, _, _, err := mean.Add(kahanC)
++				nhcbBoundsReconciledSeen = nhcbBoundsReconciledSeen || reconciled
++				_, _, reconciled, err = mean.Add(contribution)
++				if err != nil {
+ 					return mean, err
+ 				}
+-				return mean, nil
+-			}
+-			if kahanC != nil {
+-				_, _, _, err := sum.Div(count).Add(kahanC.Div(count))
+-				return sum, err
+-			}
+-			return sum.Div(count), nil
++				nhcbBoundsReconciledSeen = nhcbBoundsReconciledSeen || reconciled
++			}
++			return mean, nil
+ 		})
+ 		if err != nil {
+ 			if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
+ 				return enh.Out, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
++			} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
++				return enh.Out, annotations.New().Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
+ 			}
+ 		}
+ 		return vec, annos
+@@ -1357,11 +1433,21 @@
+ 				mean = sum / (count - 1)
+ 				kahanC /= (count - 1)
+ 			}
+-			q := (count - 1) / count
+-			mean, kahanC = kahansum.Inc(f.F/count, q*mean, q*kahanC)
++			if !enh.strictCompatibility {
++				q := (count - 1) / count
++				mean, kahanC = kahansum.Inc(f.F/count, q*mean, q*kahanC)
++				continue
++			}
++			if math.IsInf(mean, 0) && (math.IsInf(f.F, 0) && (mean > 0) == (f.F > 0) || !math.IsInf(f.F, 0) && !math.IsNaN(f.F)) {
++				continue
++			}
++			mean, kahanC = kahansum.Inc(f.F/count-(mean+kahanC)/count, mean, kahanC)
+ 		}
+ 		if incrementalMean {
+ 			return mean + kahanC
++		}
++		if enh.strictCompatibility {
++			return (sum + kahanC) / count
+ 		}
+ 		return sum/count + kahanC/count
+ 	}), nil
+@@ -1450,9 +1536,7 @@
+ 	return aggrOverTime(matrixVal, enh, func(s Series) float64 {
+ 		values := make(vectorByValueHeap, 0, len(s.Floats))
+ 		for _, f := range s.Floats {
+-			// A NaN sample makes the median, and therefore the deviation,
+-			// undefined, so propagate NaN rather than silently dropping it.
+-			if math.IsNaN(f.F) {
++			if !enh.strictCompatibility && math.IsNaN(f.F) {
+ 				return math.NaN()
+ 			}
+ 			values = append(values, Sample{F: f.F})
+@@ -1610,7 +1694,11 @@
+ 			)
+ 			for _, h := range s.Histograms[1:] {
+ 				trackCounterReset(h.H)
+-				comp, _, nhcbBoundsReconciled, err = sum.KahanAdd(h.H, comp)
++				if enh.strictCompatibility {
++					sum, _, nhcbBoundsReconciled, err = histogramAdd(sum, h.H, true)
++				} else {
++					comp, _, nhcbBoundsReconciled, err = sum.KahanAdd(h.H, comp)
++				}
+ 				if err != nil {
+ 					return sum, err
+ 				}
+@@ -1632,6 +1720,8 @@
+ 		if err != nil {
+ 			if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
+ 				return enh.Out, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
++			} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
++				return enh.Out, annotations.New().Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
+ 			}
+ 		}
+ 		return vec, annos
+@@ -2416,7 +2506,7 @@
+ 		case prevSample.H != nil && curSample.H == nil, prevSample.H == nil && curSample.H != nil:
+ 			resets++
+ 		case prevSample.H != nil && curSample.H != nil:
+-			if isStartTimestampReset(prevST, prevSample.T, curST, curSample.T) || curSample.H.DetectReset(prevSample.H) {
++			if isStartTimestampReset(prevST, prevSample.T, curST, curSample.T) || histogramReset(curSample.H, prevSample.H, enh.strictCompatibility) {
+ 				resets++
+ 			}
+ 		}
+@@ -2480,7 +2570,8 @@
+ }
+ 
+ // label_replace function operates only on series; does not look at timestamps or values.
+-func (ev *evaluator) evalLabelReplace(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
++func (ev *evaluator) evalLabelReplace(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
++	args := expr.Args
+ 	var (
+ 		dst      = stringFromArg(args[1])
+ 		repl     = stringFromArg(args[2])
+@@ -2499,6 +2590,15 @@
+ 	val, ws := ev.eval(ctx, args[0])
+ 	matrix := val.(Matrix)
+ 	lb := labels.NewBuilder(labels.EmptyLabels())
++	ev.mqeTransformMetadata(expr, func(ls labels.Labels) labels.Labels {
++		srcVal := ls.Get(src)
++		if indexes := regex.FindStringSubmatchIndex(srcVal); indexes != nil {
++			lb.Reset(ls)
++			lb.Set(dst, string(regex.ExpandString(nil, repl, srcVal, indexes)))
++			return lb.Labels()
++		}
++		return ls
++	})
+ 
+ 	for i, el := range matrix {
+ 		srcVal := el.Metric.Get(src)
+@@ -2529,7 +2629,8 @@
+ }
+ 
+ // label_join function operates only on series; does not look at timestamps or values.
+-func (ev *evaluator) evalLabelJoin(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
++func (ev *evaluator) evalLabelJoin(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
++	args := expr.Args
+ 	var (
+ 		dst       = stringFromArg(args[1])
+ 		sep       = stringFromArg(args[2])
+@@ -2550,6 +2651,14 @@
+ 	matrix := val.(Matrix)
+ 	srcVals := make([]string, len(srcLabels))
+ 	lb := labels.NewBuilder(labels.EmptyLabels())
++	ev.mqeTransformMetadata(expr, func(ls labels.Labels) labels.Labels {
++		for i, src := range srcLabels {
++			srcVals[i] = ls.Get(src)
++		}
++		lb.Reset(ls)
++		lb.Set(dst, strings.Join(srcVals, sep))
++		return lb.Labels()
++	})
+ 
+ 	for i, el := range matrix {
+ 		for i, src := range srcLabels {
+@@ -2568,6 +2677,30 @@
+ 	}
+ 
+ 	return ev.mergeSeriesWithSameLabelset(matrix), ws
++}
++
++// Capture transformed headers before the function mutates its child's matrix.
++func (ev *evaluator) mqeTransformMetadata(expr *parser.Call, transform func(labels.Labels) labels.Labels) {
++	if ev.mqeMetadata == nil {
++		return
++	}
++	inner, known := ev.mqeExprMetadata(expr.Args[0])
++	if !known {
++		return
++	}
++	metadata := make([]labels.Labels, len(inner))
++	last := make(map[string]int, len(inner))
++	for i, ls := range inner {
++		metadata[i] = transform(ls)
++		last[string(metadata[i].Bytes(nil))] = i
++	}
++	unique := metadata[:0]
++	for i, ls := range metadata {
++		if last[string(ls.Bytes(nil))] == i {
++			unique = append(unique, ls)
++		}
++	}
++	ev.mqeMetadata.series[expr] = unique
+ }
+ 
+ // Common code for date related functions.
+diff --git a/vendor/github.com/prometheus/prometheus/promql/strict.go b/vendor/github.com/prometheus/prometheus/promql/strict.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/strict.go
+@@ -0,0 +1,80 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package promql
++
++import (
++	"errors"
++
++	"github.com/prometheus/prometheus/model/histogram"
++	"github.com/prometheus/prometheus/promql/parser"
++)
++
++var errOutsideStrictProfile = errors.New("expression is outside the strict compatibility profile")
++
++// Choose the profile before preprocessing or fetching data. Prometheus parser
++// and validation errors still go through their normal paths, as do execution
++// and storage errors after the profile has been selected.
++func supportsStrictCompatibility(expr parser.Expr) bool {
++	supported := true
++	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
++		switch n := node.(type) {
++		case *parser.Call:
++			// These two functions have strict arithmetic or the legacy smoothing
++			// spelling. Other experimental functions use the stock profile.
++			supported = !n.Func.Experimental || n.Func.Name == "mad_over_time" || n.Func.Name == "double_exponential_smoothing"
++		case *parser.AggregateExpr:
++			supported = !n.Op.IsExperimentalAggregator()
++		case *parser.BinaryExpr:
++			supported = n.Op != parser.TRIM_LOWER && n.Op != parser.TRIM_UPPER &&
++				(n.VectorMatching == nil || n.VectorMatching.FillValues.LHS == nil && n.VectorMatching.FillValues.RHS == nil)
++		case *parser.VectorSelector:
++			supported = !n.Anchored && !n.Smoothed && n.OriginalOffsetExpr == nil
++		case *parser.MatrixSelector:
++			supported = n.RangeExpr == nil
++		case *parser.SubqueryExpr:
++			supported = n.RangeExpr == nil && n.StepExpr == nil && n.OriginalOffsetExpr == nil
++		}
++		if !supported {
++			return errOutsideStrictProfile
++		}
++		return nil
++	})
++	return supported
++}
++
++func incompatibleCustomBounds(left, right *histogram.FloatHistogram) bool {
++	return left.UsesCustomBuckets() && right.UsesCustomBuckets() && !histogram.CustomBucketBoundsMatch(left.CustomValues, right.CustomValues)
++}
++
++func histogramAdd(left, right *histogram.FloatHistogram, strict bool) (*histogram.FloatHistogram, bool, bool, error) {
++	if strict && incompatibleCustomBounds(left, right) {
++		return nil, false, false, histogram.ErrHistogramsIncompatibleBounds
++	}
++	return left.Add(right)
++}
++
++func histogramSub(left, right *histogram.FloatHistogram, strict bool) (*histogram.FloatHistogram, bool, bool, error) {
++	if strict && incompatibleCustomBounds(left, right) {
++		return nil, false, false, histogram.ErrHistogramsIncompatibleBounds
++	}
++	return left.Sub(right)
++}
++
++func histogramReset(current, previous *histogram.FloatHistogram, strict bool) bool {
++	if strict && current.CounterResetHint != histogram.NotCounterReset &&
++		(current.UsesCustomBuckets() != previous.UsesCustomBuckets() || incompatibleCustomBounds(current, previous)) {
++		return true
++	}
++	return current.DetectReset(previous)
++}
+diff --git a/vendor/github.com/prometheus/prometheus/util/annotations/annotations.go b/vendor/github.com/prometheus/prometheus/util/annotations/annotations.go
+--- a/vendor/github.com/prometheus/prometheus/util/annotations/annotations.go
++++ b/vendor/github.com/prometheus/prometheus/util/annotations/annotations.go
+@@ -147,16 +147,17 @@
+ 	PromQLInfo    = errors.New("PromQL info")
+ 	PromQLWarning = errors.New("PromQL warning")
+ 
+-	InvalidRatioWarning                     = fmt.Errorf("%w: ratio value should be between -1 and 1", PromQLWarning)
+-	InvalidQuantileWarning                  = fmt.Errorf("%w: quantile value should be between 0 and 1", PromQLWarning)
+-	BadBucketLabelWarning                   = fmt.Errorf("%w: bucket label %q is missing or has a malformed value", PromQLWarning, model.BucketLabel)
+-	MixedFloatsHistogramsWarning            = fmt.Errorf("%w: encountered a mix of histograms and floats for", PromQLWarning)
+-	MixedClassicNativeHistogramsWarning     = fmt.Errorf("%w: vector contains a mix of classic and native histograms", PromQLWarning)
+-	NativeHistogramNotCounterWarning        = fmt.Errorf("%w: this native histogram metric is not a counter:", PromQLWarning)
+-	NativeHistogramNotGaugeWarning          = fmt.Errorf("%w: this native histogram metric is not a gauge:", PromQLWarning)
+-	MixedExponentialCustomHistogramsWarning = fmt.Errorf("%w: vector contains a mix of histograms with exponential and custom buckets schemas for metric name", PromQLWarning)
+-	IncompatibleBucketLayoutInBinOpWarning  = fmt.Errorf("%w: incompatible bucket layout encountered for binary operator", PromQLWarning)
+-	SortInRangeQueryWarning                 = fmt.Errorf("%w: sort is ineffective for range queries since results are always ordered by labels", PromQLWarning)
++	InvalidRatioWarning                        = fmt.Errorf("%w: ratio value should be between -1 and 1", PromQLWarning)
++	InvalidQuantileWarning                     = fmt.Errorf("%w: quantile value should be between 0 and 1", PromQLWarning)
++	BadBucketLabelWarning                      = fmt.Errorf("%w: bucket label %q is missing or has a malformed value", PromQLWarning, model.BucketLabel)
++	MixedFloatsHistogramsWarning               = fmt.Errorf("%w: encountered a mix of histograms and floats for", PromQLWarning)
++	MixedClassicNativeHistogramsWarning        = fmt.Errorf("%w: vector contains a mix of classic and native histograms", PromQLWarning)
++	NativeHistogramNotCounterWarning           = fmt.Errorf("%w: this native histogram metric is not a counter:", PromQLWarning)
++	NativeHistogramNotGaugeWarning             = fmt.Errorf("%w: this native histogram metric is not a gauge:", PromQLWarning)
++	MixedExponentialCustomHistogramsWarning    = fmt.Errorf("%w: vector contains a mix of histograms with exponential and custom buckets schemas for metric name", PromQLWarning)
++	IncompatibleCustomBucketsHistogramsWarning = fmt.Errorf("%w: vector contains histograms with incompatible custom buckets for metric name", PromQLWarning)
++	IncompatibleBucketLayoutInBinOpWarning     = fmt.Errorf("%w: incompatible bucket layout encountered for binary operator", PromQLWarning)
++	SortInRangeQueryWarning                    = fmt.Errorf("%w: sort is ineffective for range queries since results are always ordered by labels", PromQLWarning)
+ 
+ 	PossibleNonCounterInfo                  = fmt.Errorf("%w: metric might not be a counter, name does not end in _total/_sum/_count/_bucket:", PromQLInfo)
+ 	PossibleNonCounterLabelInfo             = fmt.Errorf("%w: metric might not be a counter, __type__ label is not set to %q or %q", PromQLInfo, model.MetricTypeCounter, model.MetricTypeHistogram)
+@@ -473,6 +474,14 @@
+ 	}
+ }
+ 
++// NewIncompatibleCustomBucketsHistogramsWarning reports custom bucket bounds that cannot be combined.
++func NewIncompatibleCustomBucketsHistogramsWarning(metricName string, pos posrange.PositionRange) error {
++	return &annoErr{
++		PositionRange: pos,
++		Err:           fmt.Errorf("%w %q", IncompatibleCustomBucketsHistogramsWarning, metricName),
++	}
++}
++
+ // NewHistogramCounterResetCollisionWarning is used when two counter histograms are added or subtracted where one has
+ // a CounterReset hint and the other has NotCounterReset.
+ func NewHistogramCounterResetCollisionWarning(pos posrange.PositionRange, operation HistogramOperation) error {
