@@ -18,6 +18,7 @@ type PrometheusConfig struct {
 	AllowedTenants         []string                 `mapstructure:"allowed_tenants"`
 	SplitQueriesByInterval time.Duration            `mapstructure:"split_queries_by_interval"`
 	Discovery              promapi.DiscoveryOptions `mapstructure:",squash"`
+	QueryLimits            promapi.QueryLimits      `mapstructure:",squash"`
 }
 
 // IsZero omits the disabled Prometheus settings from serialized configuration.
@@ -31,6 +32,9 @@ func (c PrometheusConfig) Validate() error {
 	}
 	if c.SplitQueriesByInterval < 0 || c.SplitQueriesByInterval%time.Millisecond != 0 {
 		return errors.New("prometheus.split_queries_by_interval must be zero or a positive whole number of milliseconds")
+	}
+	if err := c.QueryLimits.Validate(); err != nil {
+		return err
 	}
 	if err := c.Discovery.Validate(); err != nil {
 		return err

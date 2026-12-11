@@ -1,7 +1,6 @@
 package promapi
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -14,59 +13,78 @@ import (
 
 // QueryRange executes a GET or form POST to /api/v1/query_range.
 func (a *API) QueryRange(w http.ResponseWriter, r *http.Request) {
+	a.queryRange(w, r, false)
+}
+
+func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) {
 	tenant, ok := a.parseQueryForm(w, r)
 	if !ok {
 		return
 	}
-	limit, err := parseLimit(r.Form.Get("limit"))
-	if err != nil {
-		writeInvalidParam(w, "limit", err)
+	limit, ok := queryResultLimit(w, r, frontend)
+	if !ok {
 		return
 	}
-	start, end, step, err := rangeParams(r.Form)
+	start, end, step, err := rangeParams(r.Form, frontend)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_data", err)
 		return
 	}
-	ctx, cancel, opts := queryOptions(w, r)
+	if maxPoints := a.limits.MaxPoints; maxPoints > 0 && rangeIntervals(start, end, step) >= int64(maxPoints) {
+		a.writeEvaluationError(w, exceededQueryLimit("max_points_per_query", "max-points-per-query", maxPoints), frontend)
+		return
+	}
+	ctx, cancel, opts := a.queryOptions(w, r, frontend)
 	if opts == nil {
 		return
 	}
 	defer cancel()
 
-	expression := r.Form.Get("query")
-	q := queryable{tenant: tenant, backends: a.backends}
-	query, err := a.engine.NewRangeQuery(ctx, q, opts, expression, start, end, step)
+	expression, err := queryExpression(r.Form.Get("query"), frontend)
 	if err != nil {
 		writeInvalidParam(w, "query", err)
+		return
+	}
+	q := queryable{tenant: tenant, backends: a.backends, limits: a.limits}
+	query, err := a.engine.NewRangeQuery(ctx, q, opts, expression, start, end, step)
+	if err != nil {
+		writeInvalidParam(w, "query", rangeExpressionError(expression, err))
 		return
 	}
 	defer query.Close()
 	stmt := query.Statement().(*parser.EvalStmt)
 
-	// All partitions and any whole-query fallback share the engine's normal
-	// request timeout, as well as any shorter timeout supplied by the caller.
-	ctx, cancelEval := context.WithTimeout(ctx, maxQueryTime)
-	defer cancelEval()
-	result := a.splitRange(ctx, q, opts, expression, stmt)
-	if result == nil {
-		result = query.Exec(ctx)
-	}
-	if result.Err != nil {
-		writeQueryError(w, result.Err)
+	if err := a.limits.validateQuery(stmt, !frontend && r.Form.Get("lookback_delta") != ""); err != nil {
+		a.writeEvaluationError(w, err, frontend)
 		return
 	}
-	writeResult(w, result, expression, limit)
+	result := a.splitRange(ctx, q, opts, expression, stmt, frontend)
+	split := result != nil
+	if !split {
+		result = query.Exec(ctx)
+	}
+	a.writeQueryResult(w, result, expression, limit, frontend, frontend && !split)
 }
 
-func rangeParams(form url.Values) (time.Time, time.Time, time.Duration, error) {
-	start, err := parseRangeTime(form.Get("start"))
-	if err != nil {
-		return time.Time{}, time.Time{}, 0, invalidParam("start", err)
+func rangeParams(form url.Values, frontend bool) (time.Time, time.Time, time.Duration, error) {
+	parseBound := func(name string) (time.Time, error) {
+		value := form.Get(name)
+		if frontend && value == "" {
+			return time.Time{}, fmt.Errorf("missing required parameter %q", name)
+		}
+		t, err := parseRangeTime(value)
+		if err != nil {
+			return time.Time{}, invalidParam(name, err)
+		}
+		return t, nil
 	}
-	end, err := parseRangeTime(form.Get("end"))
+	start, err := parseBound("start")
 	if err != nil {
-		return time.Time{}, time.Time{}, 0, invalidParam("end", err)
+		return time.Time{}, time.Time{}, 0, err
+	}
+	end, err := parseBound("end")
+	if err != nil {
+		return time.Time{}, time.Time{}, 0, err
 	}
 	if end.Before(start) {
 		return time.Time{}, time.Time{}, 0, invalidParam("end", errors.New("end timestamp must not be before start time"))
@@ -81,9 +99,7 @@ func rangeParams(form url.Values) (time.Time, time.Time, time.Duration, error) {
 	if step <= 0 {
 		return time.Time{}, time.Time{}, 0, invalidParam("step", errors.New("zero or negative query resolution step widths are not accepted. Try a positive integer"))
 	}
-	startMS := start.UnixNano() / int64(time.Millisecond)
-	endMS := end.UnixNano() / int64(time.Millisecond)
-	if (endMS-startMS)/step.Milliseconds() > 11000 {
+	if rangeIntervals(start, end, step) > 11000 {
 		return time.Time{}, time.Time{}, 0, errors.New("exceeded maximum resolution of 11,000 points per timeseries. Try decreasing the query resolution (?step=XX)")
 	}
 	return start, end, step, nil
@@ -99,4 +115,11 @@ func parseRangeTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("cannot parse %q to a valid timestamp", s)
+}
+
+func rangeIntervals(start, end time.Time, step time.Duration) int64 {
+	// Use the same millisecond grid as the stock engine.
+	startMS := start.UnixNano() / int64(time.Millisecond)
+	endMS := end.UnixNano() / int64(time.Millisecond)
+	return (endMS - startMS) / step.Milliseconds()
 }

@@ -86,13 +86,18 @@ func (b backend) readSelect(ctx context.Context, path string, req promwire.Selec
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		var message []byte
-		if path != selectPath || req.LabelsOnly {
-			message, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
-		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		// Keep the diagnostic bounded and accept only recognized query-limit
+		// responses from sample reads. Backend error pages stay private.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4097))
+		var message string
+		if len(body) <= 4096 {
+			message = strings.TrimSuffix(string(body), "\n")
 		}
-		return &selectHTTPError{code: resp.StatusCode, path: path, message: strings.TrimSuffix(string(message), "\n")}
+		if path == selectPath && !req.LabelsOnly &&
+			backendSeriesLimit(message) == 0 && message != backendQueryTimeout {
+			message = ""
+		}
+		return &selectHTTPError{code: resp.StatusCode, path: path, message: message}
 	}
 	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || contentType != promwire.ContentType {

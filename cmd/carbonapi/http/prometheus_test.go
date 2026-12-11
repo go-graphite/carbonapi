@@ -20,7 +20,7 @@ import (
 	uuid "github.com/satori/go.uuid"
 )
 
-func TestDisabledPrometheusPreservesClassicRoutes(t *testing.T) {
+func TestPrometheusPreservesClassicRoutes(t *testing.T) {
 	original, requests := config.Config, ApiMetrics.RequestsH
 	t.Cleanup(func() {
 		config.Config = original
@@ -58,10 +58,13 @@ func TestDisabledPrometheusPreservesClassicRoutes(t *testing.T) {
 	}
 
 	// Exercise the server's outer middleware and the find route's context chain.
-	serve := func(handler http.Handler, path string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, config.Config.Prefix+path, nil)
+	serve := func(handler http.Handler, method, path, encoding string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, config.Config.Prefix+path, nil)
 		req.Header.Set("Origin", "https://example.org")
-		req.Header.Set("Accept-Encoding", "gzip")
+		req.Header.Set("Accept-Encoding", encoding)
+		if method == http.MethodOptions {
+			req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+		}
 		req.Header.Set("X-Forwarded-For", "192.0.2.1")
 		req.Header.Set("X-Example-Pass", "passed")
 		req.Header.Set("X-Example-Log", "logged")
@@ -75,7 +78,7 @@ func TestDisabledPrometheusPreservesClassicRoutes(t *testing.T) {
 		"/version", "/metrics/find?query=foo.bar&format=json", "/api/v1/query?query=1", "/api/v1/query_range",
 		"/api/v1/series", "/api/v1/labels", "/api/v1/label/room/values", "/api/v1/user_stats", "/prometheus/api/v1/labels",
 	} {
-		want, got := serve(baseline, path), serve(configured, path)
+		want, got := serve(baseline, http.MethodGet, path, "gzip"), serve(configured, http.MethodGet, path, "gzip")
 		if path == "/metrics/find?query=foo.bar&format=json" {
 			// The classic find handler generates a UUID for each request.
 			for _, response := range []*httptest.ResponseRecorder{want, got} {
@@ -110,6 +113,47 @@ func TestDisabledPrometheusPreservesClassicRoutes(t *testing.T) {
 	if zipper.passed != "passed" || zipper.logged != "logged" {
 		t.Errorf("find middleware context = %+v", zipper)
 	}
+
+	t.Run("with Prometheus enabled", func(t *testing.T) {
+		mux := http.NewServeMux()
+		upstream := "http://127.0.0.1:19090"
+		cfg := config.PrometheusConfig{Enabled: true, Backends: []string{upstream}, AllowedTenants: []string{"demo"}}
+		if err := RegisterPrometheus(mux, config.Config.Prefix, cfg, []types.BackendServer{queryBackend{address: upstream}}); err != nil {
+			t.Fatal(err)
+		}
+		configured := WithPrometheus(WrapHandlers(InitHandlers(pass, log)), mux)
+		for _, path := range []string{
+			"/", "/version", "/lb_check", "/render", "/metrics/find?query=foo.bar&format=json",
+			"/metrics/expand?query=foo.bar", "/info", "/unknown", "/api/v1/unknown",
+		} {
+			for _, method := range []string{http.MethodGet, http.MethodOptions} {
+				for _, encoding := range []string{"identity", "gzip"} {
+					want, got := serve(baseline, method, path, encoding), serve(configured, method, path, encoding)
+					if want.Header().Get(ctx.HeaderUUIDAPI) != "" {
+						for _, response := range []*httptest.ResponseRecorder{want, got} {
+							if _, err := uuid.FromString(response.Header().Get(ctx.HeaderUUIDAPI)); err != nil {
+								t.Fatal(err)
+							}
+							response.Header().Del(ctx.HeaderUUIDAPI)
+						}
+					}
+					if got.Code != want.Code || !reflect.DeepEqual(got.Header(), want.Header()) || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
+						t.Errorf("%s %s with %s changed: old %d %v, new %d %v", method, path, encoding, want.Code, want.Header(), got.Code, got.Header())
+					}
+				}
+			}
+		}
+
+		req := httptest.NewRequest(http.MethodGet, config.Config.Prefix+"/prometheus/api/v1/query?query=1&time=1", nil)
+		req.Header.Set(promapi.TenantHeader, "demo")
+		req.Header.Set("Origin", "https://example.org")
+		req.Header.Set("Accept-Encoding", "gzip")
+		w := httptest.NewRecorder()
+		configured.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Header().Get("Vary") != "Accept-Encoding" || w.Header().Get("Content-Encoding") != "" {
+			t.Errorf("frontend did not receive its own middleware: %d %v %s", w.Code, w.Header(), w.Body)
+		}
+	})
 }
 
 type captureFindContext struct {

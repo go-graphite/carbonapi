@@ -22,7 +22,8 @@ func TestPrometheusConfig(t *testing.T) {
 
 	empty := ""
 	SetUpViper(zap.NewNop(), &empty, true, "CARBONAPI_TEST")
-	if Config.Prometheus.Enabled || Config.Prometheus.SplitQueriesByInterval != 0 || Config.Prometheus.Discovery != (promapi.DiscoveryOptions{}) {
+	if Config.Prometheus.Enabled || Config.Prometheus.SplitQueriesByInterval != 0 || Config.Prometheus.Discovery != (promapi.DiscoveryOptions{}) ||
+		Config.Prometheus.QueryLimits != (promapi.QueryLimits{}) {
 		t.Fatal("unexpected default Prometheus settings")
 	}
 
@@ -32,7 +33,7 @@ func TestPrometheusConfig(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "carbonapi.yaml")
-	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n  split_queries_by_interval: 6h\n  max_query_lookback: 720h\n  max_series_query_limit: 100\n  tenant_federation_max_tenants: 2\n")
+	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n  split_queries_by_interval: 6h\n  max_query_lookback: 720h\n  max_series_query_limit: 100\n  tenant_federation_max_tenants: 2\n  query_timeout: 30s\n  max_samples_per_query: 1000\n  max_fetched_series_per_query: 50\n  max_points_per_query: 200\n  max_query_length: 2h\n  max_total_query_length: 4h\n  max_partial_query_length: 1h\n")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +41,10 @@ func TestPrometheusConfig(t *testing.T) {
 	want := PrometheusConfig{
 		Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}, SplitQueriesByInterval: 6 * time.Hour,
 		Discovery: promapi.DiscoveryOptions{MaxQueryLookback: 720 * time.Hour, MaxSeriesQueryLimit: 100, TenantFederationMaxTenants: 2},
+		QueryLimits: promapi.QueryLimits{
+			Timeout: 30 * time.Second, MaxSamples: 1000, MaxFetchedSeries: 50, MaxPoints: 200,
+			MaxLength: 2 * time.Hour, MaxTotalLength: 4 * time.Hour, MaxPartialLength: time.Hour,
+		},
 	}
 	if !reflect.DeepEqual(Config.Prometheus, want) {
 		t.Errorf("decoded config %+v, want %+v", Config.Prometheus, want)

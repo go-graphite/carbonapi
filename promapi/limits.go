@@ -1,0 +1,159 @@
+package promapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+)
+
+// QueryLimits sets ceilings for Prometheus requests. Zero uses the existing
+// engine defaults for timeout and samples and disables the other ceilings.
+type QueryLimits struct {
+	Timeout          time.Duration `mapstructure:"query_timeout"`
+	MaxSamples       int           `mapstructure:"max_samples_per_query"`
+	MaxFetchedSeries int           `mapstructure:"max_fetched_series_per_query"`
+	MaxPoints        int           `mapstructure:"max_points_per_query"`
+	MaxLength        time.Duration `mapstructure:"max_query_length"`
+	MaxTotalLength   time.Duration `mapstructure:"max_total_query_length"`
+	MaxPartialLength time.Duration `mapstructure:"max_partial_query_length"`
+}
+
+func (l QueryLimits) Validate() error {
+	if l.Timeout < 0 || l.MaxSamples < 0 || l.MaxFetchedSeries < 0 || l.MaxPoints < 0 ||
+		l.MaxLength < 0 || l.MaxTotalLength < 0 || l.MaxPartialLength < 0 {
+		return errors.New("Prometheus query limits must be non-negative")
+	}
+	return nil
+}
+
+func (l QueryLimits) defaults() QueryLimits {
+	if l.Timeout == 0 {
+		l.Timeout = maxQueryTime
+	}
+	if l.MaxSamples == 0 {
+		l.MaxSamples = maxSamples
+	}
+	return l
+}
+
+const backendQueryTimeout = "per-tenant limit exceeded: query_timeout (limit: request deadline)"
+
+type queryLimitError struct {
+	code    int
+	message string
+}
+
+func (e *queryLimitError) Error() string { return e.message }
+
+func (l QueryLimits) validateQuery(stmt *parser.EvalStmt, explicitLookback bool) error {
+	if l.MaxTotalLength > 0 {
+		span := stmt.End.Sub(stmt.Start)
+		if stmt.Interval == 0 {
+			mint, maxt := promql.FindMinMaxTime(stmt)
+			span = time.UnixMilli(maxt).Sub(time.UnixMilli(mint))
+		}
+		if span > l.MaxTotalLength {
+			return &queryLimitError{http.StatusBadRequest, fmt.Sprintf(
+				"the total query time range exceeds the limit (query length: %s, limit: %s) (err-mimir-max-total-query-length). To adjust the related per-tenant limit, configure -query-frontend.max-total-query-length, or contact your service administrator.",
+				span, l.MaxTotalLength)}
+		}
+	}
+	if l.MaxLength == 0 {
+		return nil
+	}
+	lengthStmt := *stmt
+	if !explicitLookback {
+		lengthStmt.LookbackDelta = time.Millisecond
+	}
+	mint, maxt := promql.FindMinMaxTime(&lengthStmt)
+	if stmt.End.Sub(stmt.Start) > l.MaxLength || time.UnixMilli(maxt).Sub(time.UnixMilli(mint)) > l.MaxLength {
+		return exceededQueryLimit("max_query_length", "max-query-length", l.MaxLength)
+	}
+	return nil
+}
+
+func exceededQueryLimit(name, id string, limit any) error {
+	return &queryLimitError{http.StatusUnprocessableEntity, fmt.Sprintf(
+		"the query exceeded the %s limit (limit: %v) (err-mimir-%s)", name, limit, id)}
+}
+
+func queryResultLimit(w http.ResponseWriter, r *http.Request, frontend bool) (int, bool) {
+	// The frontend forwards only the parameters in its query request model.
+	if frontend {
+		return 0, true
+	}
+	limit, err := parseLimit(r.Form.Get("limit"))
+	if err != nil {
+		writeInvalidParam(w, "limit", err)
+		return 0, false
+	}
+	return limit, true
+}
+
+func (a *API) queryOptions(w http.ResponseWriter, r *http.Request, frontend bool) (context.Context, context.CancelFunc, promql.QueryOpts) {
+	timeout := a.limits.Timeout
+	var lookback time.Duration
+	if !frontend {
+		if value := r.Form.Get("timeout"); value != "" {
+			requested, err := parseDuration(value)
+			if err != nil {
+				writeInvalidParam(w, "timeout", err)
+				return nil, nil, nil
+			}
+			timeout = min(timeout, requested)
+		}
+		if value := r.Form.Get("lookback_delta"); value != "" {
+			var err error
+			lookback, err = parseDuration(value)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_data", fmt.Errorf("error parsing lookback delta duration: %w", err))
+				return nil, nil, nil
+			}
+		}
+	}
+	if err := r.Context().Err(); err != nil {
+		writeQueryError(w, err)
+		return nil, nil, nil
+	}
+	if timeout <= 0 {
+		writeInvalidParam(w, "query", context.DeadlineExceeded)
+		return nil, nil, nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	return ctx, cancel, promql.NewPrometheusQueryOpts(false, lookback)
+}
+
+func (a *API) writeEvaluationError(w http.ResponseWriter, err error, frontend bool) {
+	var size *responseSizeError
+	var limit *queryLimitError
+	var timeout promql.ErrQueryTimeout
+	var samples promql.ErrTooManySamples
+	var fetched fetchedSeriesLimitError
+	var storeStatus *selectHTTPError
+	switch {
+	case errors.As(err, &size):
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large_entry", size)
+	case errors.As(err, &fetched):
+		writeQueryError(w, fetched)
+	case errors.As(err, &limit):
+		kind := "execution"
+		if limit.code == http.StatusBadRequest {
+			kind = "bad_data"
+		}
+		writeError(w, limit.code, kind, limit)
+	case errors.As(err, &storeStatus) && storeStatus.code == http.StatusGatewayTimeout &&
+		storeStatus.message == backendQueryTimeout:
+		writeError(w, http.StatusServiceUnavailable, "timeout", errors.New("query timed out (query_timeout)"))
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout):
+		writeError(w, http.StatusServiceUnavailable, "timeout", promql.ErrQueryTimeout("query execution"))
+	case frontend && errors.As(err, &samples):
+		writeQueryError(w, exceededQueryLimit("max_samples_per_query", "max-samples-per-query", a.limits.MaxSamples))
+	default:
+		writeQueryError(w, err)
+	}
+}

@@ -3,7 +3,10 @@ package promapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"slices"
+	"time"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/promwire"
 	"github.com/prometheus/common/model"
@@ -20,6 +23,7 @@ type queryable struct {
 	tenant      string
 	backends    []backend
 	splitBudget *rangeSplitBudget
+	limits      QueryLimits
 }
 
 func (q queryable) Querier(mint, maxt int64) (storage.Querier, error) {
@@ -42,15 +46,23 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 	if req.Start > req.End {
 		return storage.EmptySeriesSet()
 	}
+	if limit := q.limits.MaxPartialLength; limit > 0 {
+		if span := time.UnixMilli(req.End).Sub(time.UnixMilli(req.Start)); span > limit {
+			return storage.ErrSeriesSet(&queryLimitError{http.StatusUnprocessableEntity, fmt.Sprintf(
+				"the query time range exceeds the limit (query length: %s, limit: %s) (err-mimir-max-query-length). To adjust the related per-tenant limit, configure -querier.max-partial-query-length, or contact your service administrator.",
+				span, limit)})
+		}
+	}
 	req.Matchers = wireMatchers(matchers)
 
 	positions := make(map[string]int)
 	var all []*series
 	var count int
+	sampleLimit := q.limits.defaults().MaxSamples
 	for _, b := range q.backends {
 		err := b.selectSeries(ctx, req, func(in promwire.Series) error {
 			// Charge the samples received, including duplicates across backends.
-			if len(in.Samples) > maxSamples-count {
+			if len(in.Samples) > sampleLimit-count {
 				return promql.ErrTooManySamples("query execution")
 			}
 			count += len(in.Samples)
@@ -76,6 +88,9 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 			if i, ok := positions[key]; ok {
 				all[i].samples = mergeSamples(all[i].samples, in.Samples)
 			} else {
+				if limit := q.limits.MaxFetchedSeries; limit > 0 && len(all) >= limit {
+					return fetchedSeriesLimitError(limit)
+				}
 				positions[key] = len(all)
 				all = append(all, &series{labels: ls, samples: in.Samples})
 			}
@@ -83,7 +98,19 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 		})
 		if err != nil {
 			var tooMany promql.ErrTooManySamples
+			var status *selectHTTPError
+			var fetched fetchedSeriesLimitError
 			switch {
+			case errors.As(err, &fetched):
+				return storage.ErrSeriesSet(fetched)
+			case errors.As(err, &status) && status.code == http.StatusGatewayTimeout &&
+				status.message == backendQueryTimeout:
+				return storage.ErrSeriesSet(status)
+			case errors.As(err, &status) && (status.code == http.StatusBadRequest || status.code == http.StatusUnprocessableEntity):
+				if limit := backendSeriesLimit(status.message); limit > 0 {
+					return storage.ErrSeriesSet(fetchedSeriesLimitError(limit))
+				}
+				return storage.ErrSeriesSet(promql.ErrStorage{Err: err})
 			case errors.Is(err, errUnsafeRangeSplit), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.As(err, &tooMany):
 				return storage.ErrSeriesSet(err)
 			default:

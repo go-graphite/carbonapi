@@ -109,7 +109,7 @@
       "timeout": "40ms"
     },
     "status": 503,
-    "body": "{\"status\":\"error\",\"errorType\":\"timeout\",\"error\":\"query timed out in expression evaluation\"}"
+    "body": "{\"status\":\"error\",\"errorType\":\"timeout\",\"error\":\"query timed out in query execution\"}"
   },
   {
     "name": "limit",

@@ -505,8 +505,10 @@ logger:
 ## Prometheus query API
 
 `prometheus.enabled` adds the `/api/v1/query` and `/api/v1/query_range` routes
-under the configured HTTP prefix. Both accept GET and form POST. The tenant
-header `X-Scope-OrgID` must contain one entry from `prometheus.allowed_tenants`.
+under the configured HTTP prefix. The `/prometheus/api/v1/` mount serves the
+frontend-compatible query responses. Both mounts also serve `format_query`.
+These routes accept GET and URL-encoded POST. The tenant header
+`X-Scope-OrgID` must contain one entry from `prometheus.allowed_tenants`.
 The authenticating proxy should set that header. Each URL in
 `prometheus.backends` must also appear in a v2 or v3 upstream group and serve the
 `/prom/v1/select` protocol.
@@ -524,8 +526,27 @@ which evaluates every range as one stock Prometheus query. A positive interval
 can partition a bare selector or a single-metric `rate()` across epoch-aligned
 boundaries. Each part uses the original step grid and reads the lookback or
 range window given by the engine. Queries with `@` modifiers, subqueries, or
-other expressions evaluate as a whole. Series limits apply after the parts have
-been combined.
+other expressions evaluate as a whole. The direct endpoints accept `timeout`,
+`lookback_delta` and `limit`, with the result limit applied after merging.
+The frontend mount uses the configured limits and follows the frontend's
+parameter forwarding rules. Both mounts include engine warnings and
+informational annotations when present. The frontend formats instant vector
+timestamps as the shortest decimal and rejects a worker response at 100 MiB
+before merging or serializing it.
+
+| Optional setting | Meaning | Default |
+| --- | --- | --- |
+| `prometheus.query_timeout` | Deadline for a query, including all range splits. A direct caller can request a shorter deadline. | `2m` |
+| `prometheus.max_fetched_series_per_query` | Maximum distinct series returned by an upstream selector across all configured stores. | No additional ceiling. |
+| `prometheus.max_samples_per_query` | Sample ceiling for one engine evaluation. | 50,000,000 |
+| `prometheus.max_points_per_query` | Maximum evaluation points per range series, in addition to the API's resolution guard. | No additional ceiling. |
+| `prometheus.max_query_length` | Maximum requested range or selector time span. | No additional ceiling. |
+| `prometheus.max_total_query_length` | Maximum time span before splitting. | No additional ceiling. |
+| `prometheus.max_partial_query_length` | Maximum time span of an upstream sample request, including lookback. | No additional ceiling. |
+
+Zero uses the documented defaults. Frontend query responses negotiate gzip and
+include `Vary: Accept-Encoding`. Direct queries, discovery and query formatting
+use the native origin and encoding policy. Graphite uses its existing middleware.
 
 ### Prometheus discovery and tenant stats
 

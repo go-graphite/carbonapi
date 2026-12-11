@@ -218,12 +218,14 @@ func main() {
 	}
 
 	r := carbonapiHttp.InitHandlers(config.Config.HeadersToPass, config.Config.HeadersToLog)
+	handler := carbonapiHttp.WrapHandlers(r)
 	if cfg := config.Config.Prometheus; cfg.Enabled {
-		if err := carbonapiHttp.RegisterPrometheus(r, config.Config.Prefix, cfg, z.z.PrometheusBackends()); err != nil {
+		mux := http.NewServeMux()
+		if err := carbonapiHttp.RegisterPrometheus(mux, config.Config.Prefix, cfg, z.z.PrometheusBackends()); err != nil {
 			logger.Fatal("failed to register Prometheus query endpoint", zap.Error(err))
 		}
+		handler = carbonapiHttp.WithPrometheus(handler, mux)
 	}
-	handler := carbonapiHttp.WrapHandlers(r)
 
 	for _, listener := range config.Config.Listeners {
 		serve(listener, handler)
