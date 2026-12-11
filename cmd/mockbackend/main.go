@@ -1,13 +1,12 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sync"
-	"time"
 
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v2"
@@ -70,7 +69,6 @@ func main() {
 
 	httpServers := make([]*http.Server, 0)
 	wg := sync.WaitGroup{}
-	wgStart := sync.WaitGroup{}
 	if !*testonly {
 		for _, c := range cfg.Listeners {
 			logger := logger.With(zap.String("listener", c.Address))
@@ -87,6 +85,15 @@ func main() {
 				listener.Code = http.StatusOK
 			}
 
+			l, err := net.Listen("tcp", listener.Address)
+			if err != nil {
+				if *test {
+					logger.Fatal("failed to bind mock listener", zap.Error(err))
+				}
+				logger.Error("failed to bind mock listener", zap.Error(err))
+				continue
+			}
+
 			logger.Info("started",
 				zap.String("listener", listener.Address),
 				zap.Any("config", c),
@@ -101,23 +108,18 @@ func main() {
 			mux.HandleFunc("/tags/autoComplete/tags", listener.tagsNamesHandler)
 
 			wg.Add(1)
-			wgStart.Add(1)
 			server := &http.Server{
 				Addr:    listener.Address,
 				Handler: mux,
 			}
-			go func(h *http.Server) {
-				wgStart.Done()
-				err = h.ListenAndServe()
-				if err != nil && err != http.ErrServerClosed {
+			go func() {
+				defer wg.Done()
+				if err := server.Serve(l); err != nil && err != http.ErrServerClosed {
 					logger.Error("failed to start server",
 						zap.Error(err),
 					)
 				}
-				wg.Done()
-			}(server)
-
-			wgStart.Wait()
+			}()
 			httpServers = append(httpServers, server)
 		}
 		logger.Info("all listeners started")
@@ -130,12 +132,11 @@ func main() {
 
 	if !*testonly {
 		if *test {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			for i := range httpServers {
-				// we don't care about error here
-				_ = httpServers[i].Shutdown(ctx)
+			// End outstanding mock requests after the final assertion, including
+			// replies that deliberately take longer than the client timeout.
+			for _, server := range httpServers {
+				_ = server.Close()
 			}
-			cancel()
 		}
 
 		wg.Wait()

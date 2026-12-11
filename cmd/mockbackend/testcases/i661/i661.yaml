@@ -9,7 +9,6 @@ test:
               - "-exact-config"
     queries:
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render/?target=fo\\(o\\).bar&format=json"
               expectedResponse:
@@ -20,7 +19,6 @@ test:
                                   - target: "fo(o).bar"
                                     datapoints: [[0,1],[1,2],[2,3],[2,4],[3,5]]
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render/?target=metric\\\\a&format=json"
               expectedResponse:

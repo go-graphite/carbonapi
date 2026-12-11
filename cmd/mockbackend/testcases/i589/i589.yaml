@@ -9,7 +9,6 @@ test:
               - "-exact-config"
     queries:
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?format=json&target=group(some.existing.metric, some.nonexisting.metric)"
               expectedResponse:
