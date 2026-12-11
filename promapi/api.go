@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-graphite/carbonapi/zipper/types"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -79,28 +78,7 @@ func (o FrontendOptions) Validate() error {
 	return o.Cardinality.Validate()
 }
 
-// New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
-func New(urls, tenants []string, groups []types.BackendServer) (*API, error) {
-	return NewWithSplitInterval(urls, tenants, groups, 0)
-}
-
-// NewWithSplitInterval enables range splitting at the supplied interval. Zero uses whole queries.
-func NewWithSplitInterval(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration) (*API, error) {
-	return NewWithOptions(urls, tenants, groups, splitInterval, DiscoveryOptions{})
-}
-
-// NewWithOptions configures the optional discovery controls alongside range splitting.
-func NewWithOptions(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions) (*API, error) {
-	return NewWithQueryLimits(urls, tenants, groups, splitInterval, discovery, QueryLimits{})
-}
-
-// NewWithQueryLimits also applies operator-supplied query ceilings.
-func NewWithQueryLimits(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions, limits QueryLimits) (*API, error) {
-	return NewWithFrontendOptions(urls, tenants, groups, splitInterval, discovery, limits, FrontendOptions{})
-}
-
-// NewWithFrontendOptions configures the Prometheus frontend's scheduling and reuse budgets.
-func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions, limits QueryLimits, frontend FrontendOptions) (*API, error) {
+func newWithBackends(tenants []string, splitInterval time.Duration, discovery DiscoveryOptions, limits QueryLimits, frontend FrontendOptions, resolve func() ([]backend, error)) (*API, error) {
 	if err := frontend.Validate(); err != nil {
 		return nil, err
 	}
@@ -114,7 +92,7 @@ func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer
 	if splitInterval < 0 || splitInterval%time.Millisecond != 0 {
 		return nil, errors.New("split interval must be zero or a positive whole number of milliseconds")
 	}
-	backends, err := selectBackends(urls, groups)
+	backends, err := resolve()
 	if err != nil {
 		return nil, err
 	}

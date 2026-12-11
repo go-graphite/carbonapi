@@ -56,13 +56,5 @@ func (c PrometheusConfig) Validate() error {
 		}
 		seen[key] = true
 	}
-	if len(c.AllowedTenants) == 0 {
-		return errors.New("prometheus.allowed_tenants must list at least one tenant")
-	}
-	for _, tenant := range c.AllowedTenants {
-		if promapi.ValidateTenantID(tenant) != nil {
-			return fmt.Errorf("invalid tenant ID %q in prometheus.allowed_tenants", tenant)
-		}
-	}
-	return nil
+	return promapi.ValidateAllowedTenants(c.AllowedTenants)
 }
