@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -39,6 +40,16 @@ type querier struct {
 }
 
 func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	return q.selectSeries(ctx, hints, matchers, nil)
+}
+
+// SelectParsed is called by the strict evaluator with the original matcher
+// slice. Keep its order and repeated matchers when constructing the request.
+func (q *querier) SelectParsed(ctx context.Context, hints *storage.SelectHints, alignedStart int64, selector *parser.VectorSelector) storage.SeriesSet {
+	return q.selectSeries(ctx, hints, selector.LabelMatchers, &alignedStart)
+}
+
+func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, alignedStart *int64) storage.SeriesSet {
 	req := promwire.SelectRequest{Tenant: q.tenant, Start: q.mint, End: q.maxt,
 		KeepSourceSeries: q.remoteRead, AcceptXOR: q.readXOR && len(q.backends) == 1}
 	// PromQL supplies the inclusive selector window, already widened for
@@ -66,22 +77,27 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 	if q.readSamplesLeft != nil {
 		sampleLimit = *q.readSamplesLeft
 	}
+	decodeLabels := selectLabels
+	if alignedStart != nil {
+		decoder := selectLabelDecoder{builder: labels.NewScratchBuilder(16)}
+		decodeLabels = decoder.decode
+	}
 	for _, b := range q.backends {
-		err := b.selectSeries(ctx, req, func(in promwire.Series) error {
+		visit := func(in promwire.Series, sourceSeries bool) error {
 			// Charge the samples received, including duplicates across backends.
 			n := len(in.Samples) + in.ChunkSamples
 			if n > sampleLimit-count {
 				return promql.ErrTooManySamples("query execution")
 			}
 			count += n
-			if n == 0 && !q.remoteRead {
+			if n == 0 && !q.remoteRead && !sourceSeries {
 				return nil
 			}
-			ls, err := selectLabels(in.Labels)
+			ls, err := decodeLabels(in.Labels)
 			if err != nil {
 				return err
 			}
-			if b := q.splitBudget; b != nil {
+			if b := q.splitBudget; b != nil && n != 0 {
 				for _, sample := range in.Samples {
 					if sample.Histogram != nil {
 						return errUnsafeRangeSplit
@@ -111,7 +127,13 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 				all = append(all, &series{labels: ls, samples: in.Samples, xorChunks: in.XORChunks})
 			}
 			return nil
-		})
+		}
+		var err error
+		if alignedStart == nil {
+			err = b.selectSeries(ctx, req, func(in promwire.Series) error { return visit(in, false) })
+		} else {
+			err = b.selectWithDemand(ctx, req, *alignedStart, visit)
+		}
 		if err != nil {
 			var tooMany promql.ErrTooManySamples
 			var status *selectHTTPError
@@ -148,19 +170,6 @@ func wireMatchers(matchers []*labels.Matcher) []promwire.Matcher {
 		out = append(out, promwire.Matcher{Name: m.Name, Value: m.Value, Type: m.Type.String()})
 	}
 	return out
-}
-
-func selectLabels(in []promwire.Label) (labels.Labels, error) {
-	builder := labels.NewScratchBuilder(len(in))
-	for _, l := range in {
-		builder.Add(l.Name, l.Value)
-	}
-	builder.Sort()
-	ls := builder.Labels()
-	if _, duplicate := ls.HasDuplicateLabelNames(); duplicate {
-		return labels.EmptyLabels(), errors.New("select backend returned duplicate label names")
-	}
-	return ls, nil
 }
 
 // Configured backend order resolves samples with the same labels and timestamp.

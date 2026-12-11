@@ -1,0 +1,140 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 0c31693..e847559 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1506,6 +1506,9 @@ type EvalNodeHelper struct {
+ 	outHashes          []uint64
+ 	firstMatched       []uint64
+ 
++	mqeExprs    []parser.Expr
++	mqeMatrices []Matrix
++
+ 	// For info series matching.
+ 	rightStrSigs map[string]Sample
+ 
+@@ -1756,6 +1759,9 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
+ 	)
+ 
+ 	if useSignatures {
++		if ev.strictCompatibility && (matching.Card == parser.CardManyToOne || matching.Card == parser.CardOneToMany) {
++			enh.mqeExprs, enh.mqeMatrices = exprs, origMatrixes
++		}
+ 		var (
+ 			// Function to compute the join signature for each series.
+ 			sigf  func(labels.Labels) string
+@@ -3766,6 +3772,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 		if matching.Card == parser.CardOneToMany {
+ 			oneSide = "left"
+ 		}
++		ev.mqeGroupedDuplicate(op, matching, returnBool, enh)
+ 		ev.mqeDuplicateError(op, matching, returnBool, enh.Ts, oneSide, pair[1], pair[0])
+ 	}
+ 
+@@ -6015,3 +6022,107 @@ func (ev *evaluator) mqeSort(expr *parser.Call, input Vector, call FunctionCall,
+ 	ev.mqeMetadata.series[expr] = headers
+ 	return output, warnings
+ }
++
++// MQE consumes whole series in output order before moving to the next group.
++// Resolve an already-detected float conflict from the original operand matrices;
++// successful queries retain their existing evaluation path.
++func (ev *evaluator) mqeGroupedDuplicate(op parser.ItemType, matching *parser.VectorMatching, returnBool bool, enh *EvalNodeHelper) {
++	if matching.Card != parser.CardManyToOne && matching.Card != parser.CardOneToMany || ev.mqeMetadata == nil || len(enh.mqeExprs) != 2 {
++		return
++	}
++	left, leftKnown := ev.mqeExprMetadata(enh.mqeExprs[0])
++	right, rightKnown := ev.mqeExprMetadata(enh.mqeExprs[1])
++	if !leftKnown || !rightKnown {
++		return
++	}
++	many, one, matrix := left, right, enh.mqeMatrices[1]
++	side := "right"
++	if matching.Card == parser.CardOneToMany {
++		many, one, matrix, side = right, left, enh.mqeMatrices[0], "left"
++	}
++	names := slices.Clone(matching.MatchingLabels)
++	if !matching.On {
++		names = append(names, labels.MetricName)
++	}
++	slices.Sort(names)
++	key := func(ls labels.Labels) string {
++		if matching.On {
++			return string(ls.BytesWithLabels(nil, names...))
++		}
++		return string(ls.BytesWithoutLabels(nil, names...))
++	}
++	include := slices.Clone(matching.Include)
++	slices.Sort(include)
++	type groupKey struct{ match, extra string }
++	type group struct {
++		series  Matrix
++		checked bool
++	}
++	groups := map[groupKey]*group{}
++	byMatch := map[string][]*group{}
++	byLabels := make(map[string]Series, len(matrix))
++	for _, s := range matrix {
++		// Mixed and histogram conflicts keep the existing diagnostic path.
++		if len(s.Histograms) != 0 {
++			return
++		}
++		byLabels[string(s.Metric.Bytes(nil))] = s
++	}
++	for _, ls := range one {
++		k := groupKey{key(ls), string(ls.BytesWithLabels(nil, include...))}
++		g := groups[k]
++		if g == nil {
++			g = &group{}
++			groups[k] = g
++			byMatch[k.match] = append(byMatch[k.match], g)
++		}
++		s, ok := byLabels[string(ls.Bytes(nil))]
++		if !ok {
++			s.Metric = ls
++		}
++		g.series = append(g.series, s)
++	}
++	byOutput := map[string]*group{}
++	helper := &EvalNodeHelper{}
++	for _, ls := range many {
++		for _, g := range byMatch[key(ls)] {
++			metric := computeResultMetric(ls, g.series[0].Metric, op, matching, returnBool, helper)
++			byOutput[string(metric.Bytes(nil))] = g
++		}
++	}
++	expr := &parser.BinaryExpr{Op: op, VectorMatching: matching, ReturnBool: returnBool}
++	for _, ls := range mqeBinaryMetadata(expr, left, right) {
++		g := byOutput[string(ls.Bytes(nil))]
++		if g == nil || g.checked {
++			continue
++		}
++		g.checked = true
++		if len(g.series) < 2 {
++			continue
++		}
++		sort.Slice(g.series, func(i, j int) bool {
++			a, b := g.series[i].Floats, g.series[j].Floats
++			return len(a) != 0 && (len(b) == 0 || a[0].T < b[0].T)
++		})
++		positions := make([]int, len(g.series))
++		for {
++			next, first := int64(math.MaxInt64), -1
++			for i, s := range g.series {
++				if positions[i] == len(s.Floats) {
++					continue
++				}
++				ts := s.Floats[positions[i]].T
++				if ts == next && first >= 0 {
++					ev.mqeDuplicateError(op, matching, returnBool, ts, side, Sample{Metric: g.series[first].Metric}, Sample{Metric: s.Metric})
++				}
++				if ts < next {
++					next, first = ts, i
++				}
++			}
++			if first < 0 {
++				break
++			}
++			positions[first]++
++		}
++	}
++}

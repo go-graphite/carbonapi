@@ -69,7 +69,7 @@ func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant strin
 	if !split {
 		result = query.Exec(ctx)
 	}
-	a.writeQueryResult(w, result, expression, limit, negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ",")), frontend, frontend && !split)
+	a.writeQueryResult(w, result, expression, limit, negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ",")), frontend, frontend && !split, strictAnnotationExpr(query))
 }
 
 func rangeParams(form url.Values, frontend bool) (time.Time, time.Time, time.Duration, error) {

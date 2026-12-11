@@ -1,0 +1,183 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index e847559..6b016bf 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1762,24 +1762,7 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
+ 		if ev.strictCompatibility && (matching.Card == parser.CardManyToOne || matching.Card == parser.CardOneToMany) {
+ 			enh.mqeExprs, enh.mqeMatrices = exprs, origMatrixes
+ 		}
+-		var (
+-			// Function to compute the join signature for each series.
+-			sigf  func(labels.Labels) string
+-			buf   = make([]byte, 0, 1024)
+-			names = slices.Clone(matching.MatchingLabels)
+-		)
+-		if matching.On {
+-			slices.Sort(names)
+-			sigf = func(lset labels.Labels) string {
+-				return string(lset.BytesWithLabels(buf, names...))
+-			}
+-		} else { // "without"
+-			names = append([]string{labels.MetricName}, names...)
+-			slices.Sort(names)
+-			sigf = func(lset labels.Labels) string {
+-				return string(lset.BytesWithoutLabels(buf, names...))
+-			}
+-		}
++		sigf := vectorMatchKey(matching, make([]byte, 0, 1024))
+ 
+ 		seriesHelpers = make([][]EvalSeriesHelper, len(exprs))
+ 		bufHelpers = make([][]EvalSeriesHelper, len(exprs))
+@@ -2645,6 +2628,11 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 			}
+ 			// parser.SubqueryExpr can be used in place of parser.MatrixSelector.
+ 			if subq, ok := a.(*parser.SubqueryExpr); ok {
++				// A subquery's range matrices may have been assembled from maps.
++				// An instant result keeps MQE's subquery series order.
++				if ev.strictCompatibility && ev.mqeMetadata == nil && ev.startTimestamp == ev.endTimestamp {
++					return ev.evalWithMetadata(ctx, expr)
++				}
+ 				matrixArgIndex = i
+ 				matrixArg = true
+ 				matrixFromSubquery = true
+@@ -3027,10 +3015,22 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
+ 					return ev.VectorUnless(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
+ 				}, e.LHS, e.RHS)
+ 			default:
+-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
++				var warnings annotations.Annotations
++				if ev.strictCompatibility && e.VectorMatching.Card == parser.CardOneToOne {
++					empty, ws := ev.mqeEmptyBinary(ctx, e)
++					if empty {
++						return Matrix{}, ws
++					}
++					warnings = ws
++				}
++				mat, ws := ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+ 					vec, err := ev.VectorBinop(e.Op, v[0], v[1], e.VectorMatching, e.ReturnBool, sh[0], sh[1], enh, e.PositionRange())
+ 					return vec, handleVectorBinopError(err, e)
+ 				}, e.LHS, e.RHS)
++				if len(warnings) == 0 {
++					return mat, ws
++				}
++				return mat, warnings.Merge(ws)
+ 			}
+ 
+ 		case lt == parser.ValueTypeVector && rt == parser.ValueTypeScalar:
+@@ -5602,7 +5602,52 @@ func (ev *evaluator) mqeDuplicateError(op parser.ItemType, matching *parser.Vect
+ 		group.Labels().String(), side, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), first.Metric.String(), second.Metric.String())
+ }
+ 
+-// MQE resolves AND/UNLESS headers before reading either operand's samples.
++// A one-to-one MQE join with no output series never evaluates either
++// operand's samples. In particular, rate and increase emit no sample infos.
++func (ev *evaluator) mqeEmptyBinary(ctx context.Context, expr *parser.BinaryExpr) (bool, annotations.Annotations) {
++	matching := expr.VectorMatching
++	if ev.enableDelayedNameRemoval || matching.FillValues.LHS != nil || matching.FillValues.RHS != nil {
++		return false, nil
++	}
++	if ev.mqeMetadata == nil {
++		ev.mqeMetadata = &mqeMetadataState{series: make(map[parser.Expr][]labels.Labels)}
++		defer func() { ev.mqeMetadata = nil }()
++	}
++	left, known, warnings, err := ev.mqePreflightMetadata(ctx, expr.LHS)
++	if err != nil {
++		ev.error(errWithWarnings{err, warnings})
++	}
++	if !known || len(left) == 0 {
++		return known, warnings
++	}
++	right, known, ws, err := ev.mqePreflightMetadata(ctx, expr.RHS)
++	warnings.Merge(ws)
++	if err != nil {
++		ev.error(errWithWarnings{err, warnings})
++	}
++	if !known || len(right) == 0 {
++		return known, warnings
++	}
++	key := vectorMatchKey(matching, nil)
++	if key(left[0]) == key(right[0]) {
++		return false, warnings
++	}
++	if len(left) > len(right) {
++		left, right = right, left
++	}
++	keys := make(map[string]struct{}, len(left))
++	for _, ls := range left {
++		keys[key(ls)] = struct{}{}
++	}
++	for _, ls := range right {
++		if _, match := keys[key(ls)]; match {
++			return false, warnings
++		}
++	}
++	return true, warnings
++}
++
++// MQE resolves join headers before reading either operand's samples.
+ // Operations whose headers require sample values retain the evaluator fallback.
+ func (ev *evaluator) mqePreflightMetadata(ctx context.Context, expr parser.Expr) ([]labels.Labels, bool, annotations.Annotations, error) {
+ 	if metadata, ok := ev.mqeMetadata.series[expr]; ok {
+@@ -5627,11 +5672,22 @@ func (ev *evaluator) mqePreflightMetadata(ctx context.Context, expr parser.Expr)
+ 	case *parser.UnaryExpr:
+ 		children = []parser.Expr{e.Expr}
+ 	case *parser.AggregateExpr:
+-		if e.Op == parser.COUNT_VALUES || e.Op == parser.TOPK || e.Op == parser.BOTTOMK || e.Param != nil && !mqeConstantScalar(e.Param) {
++		switch e.Op {
++		case parser.COUNT_VALUES, parser.TOPK, parser.BOTTOMK, parser.LIMITK, parser.LIMIT_RATIO:
++			return nil, false, nil, nil
++		}
++		if e.Param != nil && !mqeConstantScalar(e.Param) {
+ 			return nil, false, nil, nil
+ 		}
+ 		children = []parser.Expr{e.Expr}
+ 	case *parser.BinaryExpr:
++		if matching := e.VectorMatching; matching != nil && !e.Op.IsSetOperator() {
++			// A nested join needs full output labels. Unproven matching groups
++			// could create a large Cartesian product before sample validation.
++			if matching.FillValues.LHS != nil || matching.FillValues.RHS != nil || !mqeUniqueMatchInputs(e) {
++				return nil, false, nil, nil
++			}
++		}
+ 		for _, child := range []parser.Expr{e.LHS, e.RHS} {
+ 			if child.Type() == parser.ValueTypeScalar {
+ 				if !mqeConstantScalar(child) {
+@@ -5671,7 +5727,8 @@ func (ev *evaluator) mqePreflightMetadata(ctx context.Context, expr parser.Expr)
+ 		if err != nil || !known {
+ 			return nil, false, warnings, err
+ 		}
+-		if e, ok := expr.(*parser.BinaryExpr); ok && i == 0 && len(metadata) == 0 && (e.Op == parser.LAND || e.Op == parser.LUNLESS) {
++		if e, ok := expr.(*parser.BinaryExpr); ok && i == 0 && len(metadata) == 0 && e.VectorMatching != nil &&
++			(e.Op == parser.LAND || e.Op == parser.LUNLESS || e.VectorMatching.Card == parser.CardOneToOne) {
+ 			ev.mqeMetadata.series[expr] = nil
+ 			return nil, true, warnings, nil
+ 		}
+@@ -5875,19 +5932,23 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
+ 	return actual()
+ }
+ 
+-func mqeBinaryMetadata(e *parser.BinaryExpr, left, right []labels.Labels) []labels.Labels {
+-	matching := e.VectorMatching
++func vectorMatchKey(matching *parser.VectorMatching, buf []byte) func(labels.Labels) string {
+ 	names := slices.Clone(matching.MatchingLabels)
+ 	if !matching.On {
+ 		names = append(names, labels.MetricName)
+ 	}
+ 	slices.Sort(names)
+-	key := func(ls labels.Labels) string {
++	return func(ls labels.Labels) string {
+ 		if matching.On {
+-			return string(ls.BytesWithLabels(nil, names...))
++			return string(ls.BytesWithLabels(buf, names...))
+ 		}
+-		return string(ls.BytesWithoutLabels(nil, names...))
++		return string(ls.BytesWithoutLabels(buf, names...))
+ 	}
++}
++
++func mqeBinaryMetadata(e *parser.BinaryExpr, left, right []labels.Labels) []labels.Labels {
++	matching := e.VectorMatching
++	key := vectorMatchKey(matching, nil)
+ 	if e.Op == parser.LOR {
+ 		lastLeft := make(map[string]int, len(left))
+ 		for i, ls := range left {

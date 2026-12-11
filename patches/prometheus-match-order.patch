@@ -1,0 +1,122 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 0943fb6..0c31693 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2424,7 +2424,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value,
+ 				return ev.evalWithMetadata(ctx, expr)
+ 			}
+ 		case *parser.BinaryExpr:
+-			if e.Op == parser.LAND || e.Op == parser.LUNLESS || e.Op == parser.LOR {
++			if e.Op.IsSetOperator() || e.VectorMatching != nil && !mqeUniqueMatchInputs(e) {
+ 				return ev.evalWithMetadata(ctx, expr)
+ 			}
+ 		}
+@@ -2433,6 +2433,84 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value,
+ 	return ev.evalWithMetadata(ctx, expr)
+ }
+ 
++// Joins with a unique "one" side cannot choose a duplicate pair. Other joins
++// retain complete operand metadata before evaluation can release temporary nodes.
++func mqeUniqueMatchInputs(e *parser.BinaryExpr) bool {
++	unique := func(expr parser.Expr) bool { return mqeUniqueMatch(expr, e.VectorMatching) }
++	switch e.VectorMatching.Card {
++	case parser.CardManyToOne:
++		return unique(e.RHS)
++	case parser.CardOneToMany:
++		return unique(e.LHS)
++	default:
++		return unique(e.LHS) && unique(e.RHS)
++	}
++}
++
++func mqeUniqueMatch(expr parser.Expr, matching *parser.VectorMatching) bool {
++	switch e := expr.(type) {
++	case *parser.ParenExpr:
++		return mqeUniqueMatch(e.Expr, matching)
++	case *parser.StepInvariantExpr:
++		return mqeUniqueMatch(e.Expr, matching)
++	case *parser.BinaryExpr:
++		if matching.On && slices.Contains(matching.MatchingLabels, labels.MetricName) {
++			return false
++		}
++		if e.LHS.Type() == parser.ValueTypeScalar {
++			return mqeUniqueMatch(e.RHS, matching)
++		}
++		if e.RHS.Type() == parser.ValueTypeScalar {
++			return mqeUniqueMatch(e.LHS, matching)
++		}
++	case *parser.AggregateExpr:
++		if e.Without || e.Op == parser.TOPK || e.Op == parser.BOTTOMK || e.Op == parser.COUNT_VALUES || e.Op == parser.LIMITK || e.Op == parser.LIMIT_RATIO {
++			return false
++		}
++		for _, name := range e.Grouping {
++			retained := slices.Contains(matching.MatchingLabels, name) == matching.On
++			if !retained && !mqeFixedLabel(e.Expr, name) {
++				return false
++			}
++		}
++		return true
++	case *parser.VectorSelector:
++		if matching.On {
++			return false
++		}
++		for _, name := range append([]string{labels.MetricName}, matching.MatchingLabels...) {
++			if !mqeFixedLabel(e, name) {
++				return false
++			}
++		}
++		return true
++	}
++	return false
++}
++
++func mqeFixedLabel(expr parser.Expr, name string) bool {
++	switch e := expr.(type) {
++	case *parser.VectorSelector:
++		for _, m := range e.LabelMatchers {
++			if m.Name == name && m.Type == labels.MatchEqual {
++				return true
++			}
++		}
++	case *parser.MatrixSelector:
++		return mqeFixedLabel(e.VectorSelector, name)
++	case *parser.ParenExpr:
++		return mqeFixedLabel(e.Expr, name)
++	case *parser.StepInvariantExpr:
++		return mqeFixedLabel(e.Expr, name)
++	case *parser.Call:
++		switch e.Func.Name {
++		case "rate", "increase", "delta", "irate", "idelta", "max_over_time", "min_over_time", "sum_over_time", "avg_over_time", "count_over_time", "last_over_time":
++			return name != labels.MetricName && mqeFixedLabel(e.Args[0], name)
++		}
++	}
++	return false
++}
++
+ func (ev *evaluator) evalWithMetadata(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+ 	if ev.mqeMetadata == nil {
+ 		ev.mqeMetadata = &mqeMetadataState{
+@@ -5503,13 +5581,18 @@ func (h mqeBottomKHeap) Less(i, j int) bool {
+ }
+ 
+ func (ev *evaluator) mqeDuplicateError(op parser.ItemType, matching *parser.VectorMatching, returnBool bool, ts int64, side string, first, second Sample) {
+-	group := first.Metric
+-	if (changesMetricSchema(op)) || returnBool {
+-		group = group.DropMetricName()
++	group := labels.NewBuilder(first.Metric)
++	if matching.On {
++		group.Keep(matching.MatchingLabels...)
++		group.Del(labels.MetricName)
++	} else {
++		group.Del(matching.MatchingLabels...)
++		if !op.IsComparisonOperator() || returnBool {
++			group.Del(labels.MetricName)
++		}
+ 	}
+-	group = group.MatchLabels(matching.On, matching.MatchingLabels...)
+ 	ev.errorf("found duplicate series for the match group %s on the %s side of the operation at timestamp %s: %s and %s",
+-		group.String(), side, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), first.Metric.String(), second.Metric.String())
++		group.Labels().String(), side, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), first.Metric.String(), second.Metric.String())
+ }
+ 
+ // MQE resolves AND/UNLESS headers before reading either operand's samples.

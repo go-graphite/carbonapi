@@ -7,3 +7,8 @@ prometheus-select-grid.patch
 prometheus-select-windows.patch
 prometheus-mqe-parity.patch
 prometheus-strict-mqe.patch
+prometheus-selector-demand.patch
+prometheus-match-order.patch
+prometheus-series-conflicts.patch
+prometheus-subquery-and-join-metadata.patch
+prometheus-range-ordinals.patch
