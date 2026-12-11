@@ -1,0 +1,81 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 9a1b2ddf..42f47424 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1063,6 +1063,12 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
+ 				Range: durationMilliseconds(evalRange),
+ 				Func:  extractFuncFromPath(path),
+ 			}
++			if evalRange == 0 && !n.Smoothed && !n.Anchored {
++				hints.SelectLatest = true
++				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path)
++				hints.LookbackDelta = durationMilliseconds(s.LookbackDelta)
++				hints.SelectLatest = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
++			}
+ 			evalRange = 0
+ 			hints.By, hints.Grouping = extractGroupsFromPath(path)
+ 			n.UnexpandedSeriesSet = querier.Select(ctx, false, hints, n.LabelMatchers...)
+@@ -1073,6 +1079,48 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
+ 	})
+ }
+ 
++// selectorEvaluationGrid exposes the actual selector times rather than inferring
++// them from the fetch bounds. Subqueries align independently to their own step;
++// @ fixes evaluation time and each original offset shifts that time once.
++// go-graphite extension: patches/prometheus-select-grid.patch.
++func (ng *Engine) selectorEvaluationGrid(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node) (int64, int64, int64) {
++	start, end, step := timestamp.FromTime(s.Start), timestamp.FromTime(s.End), durationMilliseconds(s.Interval)
++	for _, node := range path {
++		subq, ok := node.(*parser.SubqueryExpr)
++		if !ok {
++			continue
++		}
++		if step > 0 && end >= start {
++			end = start + (end-start)/step*step
++		}
++		offset := durationMilliseconds(subq.OriginalOffset)
++		if subq.Timestamp != nil {
++			start, end = *subq.Timestamp, *subq.Timestamp
++		}
++		end -= offset
++		lower := start - offset - durationMilliseconds(subq.Range)
++		step = durationMilliseconds(subq.Step)
++		if step == 0 {
++			step = ng.noStepSubqueryIntervalFn(durationMilliseconds(subq.Range))
++		}
++		start = step * (lower / step)
++		if start <= lower {
++			start += step
++		}
++		if end < start {
++			return start, end, step
++		}
++	}
++	if step > 0 && end >= start {
++		end = start + (end-start)/step*step
++	}
++	if n.Timestamp != nil {
++		start, end, step = *n.Timestamp, *n.Timestamp, 0
++	}
++	offset := durationMilliseconds(n.OriginalOffset)
++	return start - offset, end - offset, step
++}
++
+ // extractFuncFromPath walks up the path and searches for the first instance of
+ // a function or aggregation.
+ func extractFuncFromPath(p []parser.Node) string {
+diff --git a/vendor/github.com/prometheus/prometheus/storage/interface.go b/vendor/github.com/prometheus/prometheus/storage/interface.go
+index 6cbb08d1..649ac766 100644
+--- a/vendor/github.com/prometheus/prometheus/storage/interface.go
++++ b/vendor/github.com/prometheus/prometheus/storage/interface.go
+@@ -207,6 +207,10 @@ type ExemplarQuerier interface {
+ // SelectHints specifies hints passed for data selections.
+ // This is used only as an option for implementation to use.
+ type SelectHints struct {
++	// Exact instant-selector grid (go-graphite extension; see patches/).
++	SelectLatest                                bool
++	EvalStart, EvalEnd, EvalStep, LookbackDelta int64
++
+ 	Start int64 // Start time in milliseconds for this select.
+ 	End   int64 // End time in milliseconds for this select.
+ 

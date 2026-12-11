@@ -1,0 +1,190 @@
+[
+  {
+    "name": "scalar negative zero",
+    "endpoint": "query",
+    "query": "vector(-0)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"-0\"]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"0\"]}]}}"
+    }
+  },
+  {
+    "name": "sample negative zero",
+    "endpoint": "query",
+    "query": "demo_window @ 10.001",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_window\"},\"value\":[11,\"-0\"]}]}}"
+    },
+    "frontend": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":\"demo_window\"},\"value\":[11,\"0\"]}]}}"
+    }
+  },
+  {
+    "name": "legacy instant",
+    "endpoint": "query",
+    "query": "  holt_winters( demo_window[1s],0.2,0.1 )",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[11,\"5.6000000000000005\"]}]}}"
+    }
+  },
+  {
+    "name": "legacy range",
+    "endpoint": "query_range",
+    "query": "holt_winters(demo_window[1s],0.2,0.1)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"5.6000000000000005\"],[11.700,\"5\"]]}]}}"
+    }
+  },
+  {
+    "name": "canonical gated",
+    "endpoint": "query_range",
+    "query": "double_exponential_smoothing(demo_window[1s],0.2,0.1)",
+    "direct": {
+      "status": 400,
+      "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"query\\\": 1:1: parse error: function \\\"double_exponential_smoothing\\\" is not enabled\"}"
+    }
+  },
+  {
+    "name": "experimental gated",
+    "endpoint": "query",
+    "query": "info(demo_window)",
+    "direct": {
+      "status": 400,
+      "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"query\\\": 1:1: parse error: function \\\"info\\\" is not enabled\"}"
+    }
+  },
+  {
+    "name": "legacy arity",
+    "endpoint": "query",
+    "query": "holt_winters(demo_window[1s],0.2)",
+    "direct": {
+      "status": 400,
+      "body": "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"query\\\": 1:1: parse error: expected 3 argument(s) in call to \\\"double_exponential_smoothing\\\", got 2\"}"
+    }
+  },
+  {
+    "name": "window boundaries",
+    "endpoint": "query_range",
+    "query": "sum_over_time(demo_window[1s])",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"7\"],[11.700,\"9\"],[12.400,\"5\"]]}]}}"
+    }
+  },
+  {
+    "name": "offset grid",
+    "endpoint": "query_range",
+    "query": "demo_window offset 250ms",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"__name__\":\"demo_window\"},\"values\":[[11,\"3\"],[11.700,\"4\"],[12.400,\"5\"]]}]}}"
+    }
+  },
+  {
+    "name": "fixed window",
+    "endpoint": "query_range",
+    "query": "sum_over_time(demo_window[1s] @ 11 offset 500ms)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"14\"],[11.700,\"14\"],[12.400,\"14\"]]}]}}"
+    }
+  },
+  {
+    "name": "subquery grid",
+    "endpoint": "query_range",
+    "query": "sum_over_time(demo_window[1400ms:500ms] offset 100ms)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{},\"values\":[[11,\"14\"],[11.700,\"12\"],[12.400,\"14\"]]}]}}"
+    }
+  },
+  {
+    "name": "unique group",
+    "endpoint": "query_range",
+    "query": "demo_many * on(key) group_left(replica) (demo_one and on(key) demo_many)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"key\":\"clean\",\"replica\":\"a\"},\"values\":[[11,\"1\"],[11.700,\"1\"],[12.400,\"1\"]]}]}}"
+    }
+  },
+  {
+    "name": "unused duplicate",
+    "endpoint": "query",
+    "query": "demo_many * on(key) group_left(replica) demo_one",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"key\":\"clean\",\"replica\":\"a\"},\"value\":[11,\"1\"]}]}}"
+    }
+  },
+  {
+    "name": "used right duplicate",
+    "endpoint": "query_range",
+    "query": "demo_conflict * on(key) demo_one",
+    "direct": {
+      "status": 422,
+      "body": "{\"status\":\"error\",\"errorType\":\"execution\",\"error\":\"found duplicate series for the match group {key=\\\"used\\\"} on the right side of the operation at timestamp 1970-01-01T00:00:11Z: {__name__=\\\"demo_one\\\", key=\\\"used\\\", replica=\\\"a\\\"} and {__name__=\\\"demo_one\\\", key=\\\"used\\\", replica=\\\"b\\\"}\"}"
+    }
+  },
+  {
+    "name": "used left duplicate",
+    "endpoint": "query",
+    "query": "demo_one * on(key) demo_conflict",
+    "direct": {
+      "status": 422,
+      "body": "{\"status\":\"error\",\"errorType\":\"execution\",\"error\":\"found duplicate series for the match group {key=\\\"used\\\"} on the left side of the operation at timestamp 1970-01-01T00:00:11Z: {__name__=\\\"demo_one\\\", key=\\\"used\\\", replica=\\\"a\\\"} and {__name__=\\\"demo_one\\\", key=\\\"used\\\", replica=\\\"b\\\"}\"}"
+    }
+  },
+  {
+    "name": "aggregation order",
+    "endpoint": "query",
+    "query": "count by(zone)(demo_rank)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"zone\":\"b\"},\"value\":[11,\"2\"]},{\"metric\":{\"zone\":\"a\"},\"value\":[11,\"2\"]},{\"metric\":{\"zone\":\"c\"},\"value\":[11,\"2\"]}]}}"
+    }
+  },
+  {
+    "name": "topk tie",
+    "endpoint": "query",
+    "query": "topk(1,count by(zone)(demo_rank))",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"zone\":\"b\"},\"value\":[11,\"2\"]}]}}"
+    }
+  },
+  {
+    "name": "bottomk tie",
+    "endpoint": "query",
+    "query": "bottomk(2,count by(zone)(demo_rank))",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"zone\":\"a\"},\"value\":[11,\"2\"]},{\"metric\":{\"zone\":\"b\"},\"value\":[11,\"2\"]}]}}"
+    }
+  },
+  {
+    "name": "nested range tie",
+    "endpoint": "query_range",
+    "query": "topk(1,topk(2,count by(zone)(demo_rank)))",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"zone\":\"b\"},\"values\":[[11,\"2\"],[11.700,\"2\"],[12.400,\"2\"]]}]}}"
+    }
+  },
+  {
+    "name": "format legacy",
+    "endpoint": "format_query",
+    "query": "holt_winters(demo_window[1s],0.2,0.1)",
+    "direct": {
+      "status": 200,
+      "body": "{\"status\":\"success\",\"data\":\"double_exponential_smoothing(demo_window[1s], 0.2, 0.1)\"}"
+    }
+  }
+]

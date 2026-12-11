@@ -204,9 +204,21 @@ type ExemplarQuerier interface {
 	Select(start, end int64, matchers ...[]*labels.Matcher) ([]exemplar.QueryResult, error)
 }
 
+// SampleWindows reports an engine-proven selector grid. Fetch bounds alone do
+// not prove alignment for subqueries, offsets or @ modifiers.
+func (h *SelectHints) SampleWindows() (int64, int64, int64, int64, bool) {
+	return h.EvalStart, h.EvalEnd, h.EvalStep, h.LookbackDelta, h.SelectWindows
+}
+
 // SelectHints specifies hints passed for data selections.
 // This is used only as an option for implementation to use.
 type SelectHints struct {
+	// Exact union of ordinary selector windows (go-graphite extension).
+	SelectWindows bool
+	// Exact instant-selector grid (go-graphite extension; see patches/).
+	SelectLatest                                bool
+	EvalStart, EvalEnd, EvalStep, LookbackDelta int64
+
 	Start int64 // Start time in milliseconds for this select.
 	End   int64 // End time in milliseconds for this select.
 

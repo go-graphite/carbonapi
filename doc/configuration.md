@@ -522,7 +522,7 @@ prometheus:
 ```
 
 The query API is disabled by default. The split interval defaults to `0s`,
-which evaluates every range as one stock Prometheus query. A positive interval
+which evaluates every range as one engine query. A positive interval
 can partition a bare selector or a single-metric `rate()` across epoch-aligned
 boundaries. Each part uses the original step grid and reads the lookback or
 range window given by the engine. Queries with `@` modifiers, subqueries, or
@@ -547,6 +547,18 @@ before merging or serializing it.
 Zero uses the documented defaults. Frontend query responses negotiate gzip and
 include `Vary: Accept-Encoding`. Direct queries, discovery and query formatting
 use the native origin and encoding policy. Graphite uses its existing middleware.
+
+### Prometheus engine
+
+The default `prometheus.engine: prometheus` uses the serial evaluator. Set
+`prometheus.engine: parallel` to let eligible long range queries evaluate
+contiguous time slices on up to four workers. Each evaluation reads the original
+selector window once and combines the worker results in time order. Instant
+queries, unsupported expressions, and queries unsafe to partition run serially.
+
+The enabled Prometheus API accepts `holt_winters` and evaluates it with
+Prometheus's double exponential smoothing function. The execution parser keeps
+the upstream experimental gates for the canonical spelling and other functions.
 
 ### Prometheus scheduling and reuse
 

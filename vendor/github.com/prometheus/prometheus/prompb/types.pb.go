@@ -1322,7 +1322,7 @@ func (m *Sample) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		i--
 		dAtA[i] = 0x10
 	}
-	if m.Value != 0 {
+	if math.Float64bits(m.Value) != 0 {
 		i -= 8
 		encoding_binary.LittleEndian.PutUint64(dAtA[i:], uint64(math.Float64bits(float64(m.Value))))
 		i--
@@ -2072,7 +2072,7 @@ func (m *Sample) Size() (n int) {
 	}
 	var l int
 	_ = l
-	if m.Value != 0 {
+	if math.Float64bits(m.Value) != 0 {
 		n += 9
 	}
 	if m.Timestamp != 0 {

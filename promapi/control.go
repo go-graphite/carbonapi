@@ -4,24 +4,13 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/prometheus/prometheus/promql"
+	"github.com/go-graphite/carbonapi/promapi/promqlcompat"
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
-// Register the legacy name before any API can parse or evaluate queries. The
-// stock parser and evaluator share these read-only registries at request time.
-func init() {
-	const legacy, current = "holt_winters", "double_exponential_smoothing"
-	alias := *parser.Functions[current]
-	alias.Name = legacy
-	alias.Experimental = false
-	parser.Functions[legacy] = &alias
-	promql.FunctionCalls[legacy] = promql.FunctionCalls[current]
-}
+var queryParser = promqlcompat.NewParser(parser.Options{})
 
-var queryParser = parser.NewParser(parser.Options{})
-
-var formatParser = parser.NewParser(parser.Options{
+var formatParser = promqlcompat.NewParser(parser.Options{
 	EnableExperimentalFunctions: true,
 	ExperimentalDurationExpr:    true,
 })
@@ -40,7 +29,7 @@ func (a *API) queryExpression(expression string, frontend bool) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return expr.String(), nil
+	return promqlcompat.Reprint(expression, expr), nil
 }
 
 func (a *API) formatQuery(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,75 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -3210,25 +3210,41 @@
+ 	rightSigsPresent := enh.resetSigsPresent()
+ 
+ 	// Add all rhs samples to a map so we can easily find matches later.
++	// The rhs is guaranteed to be the 'one' side. Several samples with the same
++	// signature make the matching many-to-many, but that is an error only when
++	// the group is actually used at this step, as in Mimir's query engine:
++	// duplicates nothing on the 'many' side matches are ignored. (go-graphite
++	// patch: patches/prometheus-promql-used-duplicates.patch)
++	var duplicates map[int][2]Sample
+ 	for i, rs := range rhs {
+ 		sigOrd := rhsh[i].sigOrdinal
+-		// The rhs is guaranteed to be the 'one' side. Having multiple samples
+-		// with the same signature means that the matching is many-to-many.
+ 		if rightSigsPresent[sigOrd] {
+-			duplSample := rightSigs[sigOrd]
+-			// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
+-			oneSide := "right"
+-			if matching.Card == parser.CardOneToMany {
+-				oneSide = "left"
++			if duplicates == nil {
++				duplicates = make(map[int][2]Sample)
+ 			}
+-			matchedLabels := rs.Metric.MatchLabels(matching.On, matching.MatchingLabels...)
+-			// Many-to-many matching not allowed.
+-			ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
+-				";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, rs.Metric.String(), duplSample.Metric.String())
++			if _, ok := duplicates[sigOrd]; !ok {
++				duplicates[sigOrd] = [2]Sample{rs, rightSigs[sigOrd]}
++			}
++			continue
+ 		}
+ 		rightSigs[sigOrd] = rs
+ 		rightSigsPresent[sigOrd] = true
+ 	}
++	duplicateError := func(sigOrd int) {
++		pair, ok := duplicates[sigOrd]
++		if !ok {
++			return
++		}
++		// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
++		oneSide := "right"
++		if matching.Card == parser.CardOneToMany {
++			oneSide = "left"
++		}
++		matchedLabels := pair[0].Metric.MatchLabels(matching.On, matching.MatchingLabels...)
++		// Many-to-many matching not allowed.
++		ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
++			";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, pair[0].Metric.String(), pair[1].Metric.String())
++	}
+ 
+ 	var (
+ 		// Tracks the match-signature for one-to-one operations.
+@@ -3316,6 +3332,9 @@
+ 		var rs Sample
+ 		if rightSigsPresent[sigOrd] {
+ 			// Found a match in the rhs.
++			if duplicates != nil {
++				duplicateError(sigOrd)
++			}
+ 			rs = rightSigs[sigOrd]
+ 		} else {
+ 			// Have to fall back to the fill value.
+@@ -3341,6 +3360,9 @@
+ 			if (matching.Card == parser.CardOneToOne && matchedSigsPresent[sigOrd]) ||
+ 				(matching.Card != parser.CardOneToOne && len(matchedSigs[sigOrd]) > 0) {
+ 				continue // Already matched.
++			}
++			if duplicates != nil {
++				duplicateError(sigOrd)
+ 			}
+ 			ls := Sample{
+ 				Metric: rs.Metric.MatchLabels(matching.On, matching.MatchingLabels...),

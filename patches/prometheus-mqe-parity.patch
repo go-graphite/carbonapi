@@ -1,0 +1,195 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1104,7 +1104,7 @@
+ 			}
+ 			evalRange = 0
+ 			hints.By, hints.Grouping = extractGroupsFromPath(path)
+-			n.UnexpandedSeriesSet = querier.Select(ctx, false, hints, n.LabelMatchers...)
++			n.UnexpandedSeriesSet = querier.Select(ctx, true, hints, n.LabelMatchers...)
+ 		case *parser.MatrixSelector:
+ 			evalRange = n.Range
+ 		}
+@@ -1210,6 +1210,12 @@
+ }
+ 
+ func expandSeriesSet(ctx context.Context, it storage.SeriesSet) (res []storage.Series, ws annotations.Annotations, err error) {
++	// Native readers can transfer an already validated, sorted header slice.
++	if bulk, ok := it.(interface {
++		ExpandSeriesSet(context.Context) ([]storage.Series, annotations.Annotations, error)
++	}); ok {
++		return bulk.ExpandSeriesSet(ctx)
++	}
+ 	for it.Next() {
+ 		select {
+ 		case <-ctx.Done():
+@@ -1730,7 +1736,9 @@
+ 	var result Matrix
+ 
+ 	groupCount := 0
+-	for si, series := range inputMatrix {
++	// MQE emits a group after its last contributing input series.
++	for si := len(inputMatrix) - 1; si >= 0; si-- {
++		series := inputMatrix[si]
+ 		var groupingKey uint64
+ 		groupingKey, buf = generateGroupingKey(series.Metric, sortedGrouping, aggExpr.Without, buf)
+ 		index, ok := groupToResultIndex[groupingKey]
+@@ -1745,6 +1753,10 @@
+ 			groupCount++
+ 		}
+ 		seriesToResult[si] = index
++	}
++	slices.Reverse(result)
++	for i := range seriesToResult {
++		seriesToResult[i] = groupCount - 1 - seriesToResult[i]
+ 	}
+ 	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
+ 		dst := 0
+@@ -1839,8 +1851,21 @@
+ 	switch aggExpr.Op {
+ 	case parser.TOPK, parser.BOTTOMK, parser.LIMITK, parser.LIMIT_RATIO:
+ 		result = make(Matrix, 0, len(seriess))
+-		for _, ss := range seriess {
+-			result = append(result, ss)
++		if aggExpr.Op == parser.TOPK || aggExpr.Op == parser.BOTTOMK {
++			order := make([]int, len(inputMatrix))
++			for i := range order {
++				order[i] = i
++			}
++			slices.SortStableFunc(order, func(a, b int) int { return seriesToResult[a] - seriesToResult[b] })
++			for _, i := range order {
++				if series, ok := seriess[inputMatrix[i].Metric.Hash()]; ok {
++					result = append(result, series)
++				}
++			}
++		} else {
++			for _, ss := range seriess {
++				result = append(result, ss)
++			}
+ 		}
+ 	default:
+ 		// Remove empty result rows.
+@@ -3377,10 +3402,7 @@
+ 		if matching.Card == parser.CardOneToMany {
+ 			oneSide = "left"
+ 		}
+-		matchedLabels := pair[0].Metric.MatchLabels(matching.On, matching.MatchingLabels...)
+-		// Many-to-many matching not allowed.
+-		ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
+-			";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, pair[0].Metric.String(), pair[1].Metric.String())
++		ev.mqeDuplicateError(op, matching, returnBool, enh.Ts, oneSide, pair[1], pair[0])
+ 	}
+ 
+ 	var (
+@@ -3400,6 +3422,20 @@
+ 			if enh.firstMatched == nil {
+ 				enh.firstMatched = make([]uint64, enh.numSigs)
+ 			}
++		}
++	}
++
++	if matching.Card == parser.CardOneToOne {
++		leftSigs := make(map[int]Sample, len(lhs))
++		for i, sample := range lhs {
++			sig := lhsh[i].sigOrdinal
++			if !rightSigsPresent[sig] {
++				continue
++			}
++			if first, ok := leftSigs[sig]; ok {
++				ev.mqeDuplicateError(op, matching, returnBool, enh.Ts, "left", first, sample)
++			}
++			leftSigs[sig] = sample
+ 		}
+ 	}
+ 
+@@ -4327,12 +4363,12 @@
+ 				// Ignore histogram sample and add info annotation.
+ 				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("bottomk", e.PosRange))
+ 			case int64(len(group.heap)) < k:
+-				heap.Push((*vectorByReverseValueHeap)(&group.heap), &s)
++				heap.Push(mqeBottomKHeap{&group.heap}, &s)
+ 			case group.heap[0].F > s.F || (math.IsNaN(group.heap[0].F) && !math.IsNaN(s.F)):
+ 				// This new element is smaller than the previous biggest element - overwrite that.
+ 				group.heap[0] = s
+ 				if k > 1 {
+-					heap.Fix((*vectorByReverseValueHeap)(&group.heap), 0) // Maintain the heap invariant.
++					heap.Fix(mqeBottomKHeap{&group.heap}, 0) // Maintain the heap invariant.
+ 				}
+ 			}
+ 
+@@ -4396,22 +4432,32 @@
+ 			continue
+ 		}
+ 		switch op {
+-		case parser.TOPK:
+-			// The heap keeps the lowest value on top, so reverse it.
+-			if len(aggr.heap) > 1 {
+-				sort.Sort(sort.Reverse(aggr.heap))
+-			}
+-			for _, v := range aggr.heap {
+-				add(v.Metric, v.F, v.H, v.DropName)
+-			}
+-
+-		case parser.BOTTOMK:
+-			// The heap keeps the highest value on top, so reverse it.
+-			if len(aggr.heap) > 1 {
+-				sort.Sort(sort.Reverse((*vectorByReverseValueHeap)(&aggr.heap)))
+-			}
+-			for _, v := range aggr.heap {
+-				add(v.Metric, v.F, v.H, v.DropName)
++		case parser.TOPK, parser.BOTTOMK:
++			ordered := make(Vector, len(aggr.heap))
++			nanCount := 0
++			for _, sample := range aggr.heap {
++				if math.IsNaN(sample.F) {
++					nanCount++
++				}
++			}
++			idx := len(ordered) - nanCount - 1
++			for len(aggr.heap) > 0 {
++				var sample Sample
++				if op == parser.TOPK {
++					sample = heap.Pop(&aggr.heap).(Sample)
++				} else {
++					sample = heap.Pop(mqeBottomKHeap{&aggr.heap}).(Sample)
++				}
++				if math.IsNaN(sample.F) {
++					ordered[len(ordered)-nanCount] = sample
++					nanCount--
++				} else {
++					ordered[idx] = sample
++					idx--
++				}
++			}
++			for _, sample := range ordered {
++				add(sample.Metric, sample.F, sample.H, sample.DropName)
+ 			}
+ 
+ 		case parser.LIMITK, parser.LIMIT_RATIO:
+@@ -5124,3 +5170,27 @@
+ 
+ 	return out
+ }
++
++// mqeBottomKHeap follows MQE 3.0.1's bottomKLess, including NaN handling.
++type mqeBottomKHeap struct{ *vectorByValueHeap }
++
++func (h mqeBottomKHeap) Less(i, j int) bool {
++	a, b := (*h.vectorByValueHeap)[i].F, (*h.vectorByValueHeap)[j].F
++	if math.IsNaN(a) {
++		return false
++	}
++	if math.IsNaN(b) {
++		return true
++	}
++	return a > b
++}
++
++func (ev *evaluator) mqeDuplicateError(op parser.ItemType, matching *parser.VectorMatching, returnBool bool, ts int64, side string, first, second Sample) {
++	group := first.Metric
++	if (changesMetricSchema(op)) || returnBool {
++		group = group.DropMetricName()
++	}
++	group = group.MatchLabels(matching.On, matching.MatchingLabels...)
++	ev.errorf("found duplicate series for the match group %s on the %s side of the operation at timestamp %s: %s and %s",
++		group.String(), side, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), first.Metric.String(), second.Metric.String())
++}

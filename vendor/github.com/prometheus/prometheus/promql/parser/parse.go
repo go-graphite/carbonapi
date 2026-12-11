@@ -42,6 +42,8 @@ var parserPool = sync.Pool{
 
 // Options holds the configuration for the PromQL parser.
 type Options struct {
+	// Functions optionally supplies an immutable function registry for this parser.
+	Functions                    map[string]*Function
 	EnableExperimentalFunctions  bool
 	ExperimentalDurationExpr     bool
 	EnableExtendedRangeSelectors bool
@@ -171,6 +173,9 @@ func newParser(input string, opts Options) *parser {
 	p := parserPool.Get().(*parser)
 
 	p.functions = Functions
+	if opts.Functions != nil {
+		p.functions = opts.Functions
+	}
 	p.injecting = false
 	p.parseErrors = nil
 	p.generatedParserResult = nil

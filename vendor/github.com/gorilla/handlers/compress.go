@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/felixge/httpsnoop"
 )
@@ -79,6 +80,14 @@ func CompressHandlerLevel(h http.Handler, level int) http.Handler {
 		gzipEncoding  = "gzip"
 		flateEncoding = "deflate"
 	)
+	gzipWriters := sync.Pool{New: func() interface{} {
+		w, _ := gzip.NewWriterLevel(io.Discard, level)
+		return w
+	}}
+	flateWriters := sync.Pool{New: func() interface{} {
+		w, _ := flate.NewWriter(io.Discard, level)
+		return w
+	}}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// detect what encoding to use
@@ -107,13 +116,20 @@ func CompressHandlerLevel(h http.Handler, level int) http.Handler {
 		}
 
 		// wrap the ResponseWriter with the writer for the chosen encoding
-		var encWriter io.WriteCloser
+		pool := &flateWriters
 		if encoding == gzipEncoding {
-			encWriter, _ = gzip.NewWriterLevel(w, level)
-		} else if encoding == flateEncoding {
-			encWriter, _ = flate.NewWriter(w, level)
+			pool = &gzipWriters
 		}
-		defer encWriter.Close()
+		encWriter := pool.Get().(interface {
+			io.WriteCloser
+			Reset(io.Writer)
+		})
+		encWriter.Reset(w)
+		defer func() {
+			encWriter.Close()
+			encWriter.Reset(io.Discard)
+			pool.Put(encWriter)
+		}()
 
 		w.Header().Set("Content-Encoding", encoding)
 		r.Header.Del(acceptEncoding)

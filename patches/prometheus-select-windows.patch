@@ -1,0 +1,37 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1096,11 +1096,11 @@
+ 				Range: durationMilliseconds(evalRange),
+ 				Func:  extractFuncFromPath(path),
+ 			}
+-			if evalRange == 0 && !n.Smoothed && !n.Anchored {
+-				hints.SelectLatest = true
++			if !n.Smoothed && !n.Anchored {
+ 				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path)
+ 				hints.LookbackDelta = durationMilliseconds(s.LookbackDelta)
+-				hints.SelectLatest = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
++				hints.SelectWindows = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
++				hints.SelectLatest = evalRange == 0 && hints.SelectWindows
+ 			}
+ 			evalRange = 0
+ 			hints.By, hints.Grouping = extractGroupsFromPath(path)
+--- a/vendor/github.com/prometheus/prometheus/storage/interface.go
++++ b/vendor/github.com/prometheus/prometheus/storage/interface.go
+@@ -204,9 +204,17 @@
+ 	Select(start, end int64, matchers ...[]*labels.Matcher) ([]exemplar.QueryResult, error)
+ }
+ 
++// SampleWindows reports an engine-proven selector grid. Fetch bounds alone do
++// not prove alignment for subqueries, offsets or @ modifiers.
++func (h *SelectHints) SampleWindows() (int64, int64, int64, int64, bool) {
++	return h.EvalStart, h.EvalEnd, h.EvalStep, h.LookbackDelta, h.SelectWindows
++}
++
+ // SelectHints specifies hints passed for data selections.
+ // This is used only as an option for implementation to use.
+ type SelectHints struct {
++	// Exact union of ordinary selector windows (go-graphite extension).
++	SelectWindows bool
+ 	// Exact instant-selector grid (go-graphite extension; see patches/).
+ 	SelectLatest                                bool
+ 	EvalStart, EvalEnd, EvalStep, LookbackDelta int64

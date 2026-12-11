@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -74,6 +77,14 @@ func TestPrometheusPreservesClassicRoutes(t *testing.T) {
 	}
 	baseline := handlers.ProxyHeaders(handlers.CORS()(handlers.CompressHandler(classic)))
 	configured := WrapHandlers(disabled)
+	digest := sha256.New()
+	snapshot := json.NewEncoder(digest)
+	record := func(method, path, encoding string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if err := snapshot.Encode([]any{method, path, encoding, w.Code, w.Header(), w.Body.Bytes()}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, path := range []string{
 		"/version", "/metrics/find?query=foo.bar&format=json", "/api/v1/query?query=1", "/api/v1/query_range",
 		"/api/v1/series", "/api/v1/labels", "/api/v1/label/room/values", "/api/v1/user_stats", "/prometheus/api/v1/labels",
@@ -95,6 +106,7 @@ func TestPrometheusPreservesClassicRoutes(t *testing.T) {
 		if got.Code != want.Code || !reflect.DeepEqual(got.Header(), want.Header()) || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
 			t.Errorf("%s changed with Prometheus disabled", path)
 		}
+		record(http.MethodGet, path, "gzip", got)
 		if got.Header().Get("Content-Encoding") != "gzip" || got.Header().Get("Access-Control-Allow-Origin") != "*" {
 			t.Errorf("%s missing classic gzip or CORS headers: %v", path, got.Header())
 		}
@@ -127,7 +139,7 @@ func TestPrometheusPreservesClassicRoutes(t *testing.T) {
 			"/metrics/expand?query=foo.bar", "/info", "/unknown", "/api/v1/unknown",
 		} {
 			for _, method := range []string{http.MethodGet, http.MethodOptions} {
-				for _, encoding := range []string{"identity", "gzip"} {
+				for _, encoding := range []string{"identity", "gzip", "deflate"} {
 					want, got := serve(baseline, method, path, encoding), serve(configured, method, path, encoding)
 					if want.Header().Get(ctx.HeaderUUIDAPI) != "" {
 						for _, response := range []*httptest.ResponseRecorder{want, got} {
@@ -140,6 +152,7 @@ func TestPrometheusPreservesClassicRoutes(t *testing.T) {
 					if got.Code != want.Code || !reflect.DeepEqual(got.Header(), want.Header()) || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
 						t.Errorf("%s %s with %s changed: old %d %v, new %d %v", method, path, encoding, want.Code, want.Header(), got.Code, got.Header())
 					}
+					record(method, path, encoding, got)
 				}
 			}
 		}
@@ -154,6 +167,13 @@ func TestPrometheusPreservesClassicRoutes(t *testing.T) {
 			t.Errorf("frontend did not receive its own middleware: %d %v %s", w.Code, w.Header(), w.Body)
 		}
 	})
+	// Snapshot of the same routes with upstream Gorilla handlers v1.5.2.
+	// Each row includes the status, complete header map and raw entity.
+	const stockWire = "bc1ad7ce4370dced1d90deb3c5c2e743415ff42721615cb2c28d80112cbd61a7"
+	if got := fmt.Sprintf("%x", digest.Sum(nil)); got != stockWire {
+		t.Fatalf("classic wire digest %s, want %s", got, stockWire)
+	}
+	t.Logf("classic route wire SHA-256 %s", stockWire)
 }
 
 type captureFindContext struct {
