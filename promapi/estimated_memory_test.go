@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,4 +166,117 @@ func TestEstimatedMemoryRangeSplit(t *testing.T) {
 	req := memoryTestRequest("/prometheus", "up", true)
 	assertMemoryTestAdmitted(t, req.serve(capped), req.serve(base))
 	assertEstimatedMemoryRejection(t, req.serve(whole), 280)
+}
+
+func compoundMemoryFixture() []engineFixtureSeries {
+	data := estimatedMemoryFixture()
+	boundary := estimatedMemoryFixture()
+	for i, job := range []string{"red", "blue"} {
+		boundary[i].metric = "demo_boundary"
+		boundary[i].labels = append(boundary[i].labels,
+			promwire.Label{Name: "job", Value: job},
+			promwire.Label{Name: "replica", Value: fmt.Sprint(i + 1)})
+	}
+	data = append(data, boundary...)
+	return append(data, strictEngineData()...)
+}
+
+func TestEstimatedMemoryCompoundQueries(t *testing.T) {
+	data := compoundMemoryFixture()
+	for _, tc := range []struct {
+		name, expr  string
+		ranged      bool
+		rejectBelow int64
+		empty       bool
+	}{
+		{"instant join", "up + up", false, 353, false},
+		{"range join", "up + up", true, 609, false},
+		{"grouped join", "sum(up + up)", true, 583, false},
+		{"set difference", "up unless up", true, 345, true},
+		{"nested join", "sum(up + up)[5s:1s]", false, 647, false},
+		{"aligned subquery", "sum_over_time(sum(up + up)[4s:1s])", false, 647, false},
+		{"boundary only subquery", "(demo_boundary + demo_boundary)[1s:2s]", false, 376, true},
+		{"fixed window", "rate(up[3s] @ 3)", true, 337, false},
+		{"nested aggregation", "sum(count by (id) (rate(up[3s])))", true, 351, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, base := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 0)
+			_, admitted := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 1600)
+			_, bounded := newMemoryTestAPI(t, data, "strict", 24*time.Hour, tc.rejectBelow)
+			for _, prefix := range []string{"", "/prometheus"} {
+				req := memoryTestRequest(prefix, tc.expr, tc.ranged)
+				want := req.serve(base)
+				if tc.empty {
+					const emptyMatrix = `{"status":"success","data":{"resultType":"matrix","result":[]}}`
+					if want.Code != http.StatusOK || want.Body.String() != emptyMatrix {
+						t.Fatalf("expected an empty matrix: %d %s", want.Code, want.Body)
+					}
+				}
+				assertMemoryTestAdmitted(t, req.serve(admitted), want)
+				assertEstimatedMemoryRejection(t, req.serve(bounded), tc.rejectBelow)
+			}
+		})
+	}
+}
+
+func TestEstimatedMemoryCompoundMissingOperand(t *testing.T) {
+	data := estimatedMemoryFixture()
+	_, base := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 0)
+	_, bounded := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 127)
+	for _, prefix := range []string{"", "/prometheus"} {
+		req := memoryTestRequest(prefix, "up and missing", true)
+		assertMemoryTestAdmitted(t, req.serve(bounded), req.serve(base))
+	}
+}
+
+func TestEstimatedMemoryCompoundPeak(t *testing.T) {
+	a, _ := newMemoryTestAPI(t, estimatedMemoryFixture(), "strict", 0, 0)
+	ctx := context.Background()
+	q := queryable{tenant: "demo", backends: a.backends, limits: a.limits}
+	const peak = 354
+	for _, cap := range []uint64{peak - 1, peak} {
+		opts := promql.WithEstimatedMemoryLimit(promql.NewPrometheusQueryOpts(false, 0), cap)
+		query, err := a.engine.NewInstantQuery(ctx, q, opts, "up + up", time.Unix(5, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := query.Exec(ctx)
+		query.Close()
+		if cap == peak {
+			if res.Err != nil {
+				t.Fatal(res.Err)
+			}
+			continue
+		}
+		var limit promql.ErrEstimatedMemoryLimit
+		if !errors.As(res.Err, &limit) || limit.Limit != cap || limit.Estimated != peak {
+			t.Fatalf("expected cap %d and attempted reservation %d, got %+v (%v)", cap, peak, limit, res.Err)
+		}
+	}
+}
+
+func TestEstimatedMemoryCompoundLimitOrder(t *testing.T) {
+	data := compoundMemoryFixture()
+	_, base := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 0)
+	_, bounded := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 280)
+	_, admitted := newMemoryTestAPI(t, data, "strict", 24*time.Hour, 1600)
+	for _, prefix := range []string{"", "/prometheus"} {
+		conflict := memoryTestRequest(prefix, "demo_conflict + on (key) group_left (replica) demo_one", false)
+		conflict.params.Set("time", "11")
+		assertEstimatedMemoryRejection(t, conflict.serve(bounded), 280)
+		want := conflict.serve(base)
+		got := conflict.serve(admitted)
+		if want.Code != http.StatusUnprocessableEntity || !strings.Contains(want.Body.String(), "found duplicate series") ||
+			got.Code != want.Code || got.Body.String() != want.Body.String() {
+			t.Fatalf("duplicate error after admission: got %d %s, want %d %s", got.Code, got.Body, want.Code, want.Body)
+		}
+
+		invalid := memoryTestRequest(prefix, "up + up", true)
+		invalid.params.Set("step", "0")
+		want = invalid.serve(base)
+		got = invalid.serve(bounded)
+		if want.Code != http.StatusBadRequest || got.Code != want.Code || got.Body.String() != want.Body.String() {
+			t.Fatalf("range validation before evaluation: got %d %s, want %d %s", got.Code, got.Body, want.Code, want.Body)
+		}
+	}
 }

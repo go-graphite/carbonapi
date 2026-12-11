@@ -18,3 +18,7 @@ prometheus-instant-group-order.patch
 prometheus-empty-binary-metadata.patch
 prometheus-subquery-range-sum.patch
 prometheus-estimated-memory.patch
+prometheus-estimated-memory-joins.patch
+prometheus-estimated-memory-subquery-boundary.patch
+prometheus-estimated-memory-empty-subquery.patch
+prometheus-estimated-memory-plan-coverage.patch

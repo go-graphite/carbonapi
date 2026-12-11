@@ -566,10 +566,11 @@ ordinary Prometheus evaluation. Parser feature gates still apply in all modes.
 A positive `prometheus.max_estimated_memory_consumption_per_query` makes strict
 evaluations return HTTP 422 when an estimated allocation exceeds the byte
 ceiling. Each instant query or admitted range partition starts with a fresh
-budget. The estimate models evaluation buffers for selectors, range windows,
-scalar operations, and basic aggregations. Mimir can also charge its streamed
-storage chunks. CarbonAPI receives decoded samples, so that part of Mimir's
-estimate can differ at the same cap. The sample ceiling is independent.
+budget. The evaluator charges materialized results and checks the estimated
+operator reservations for supported joins, set operations and subqueries against
+the same ceiling. Mimir can also charge its streamed storage chunks. CarbonAPI
+receives decoded samples, so that part of Mimir's estimate can differ at the
+same cap. The sample ceiling is independent.
 Queries that select the stock evaluator, including strict-mode fallbacks,
 follow the stock evaluator's limits.
 

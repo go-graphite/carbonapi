@@ -1,0 +1,707 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 77f0a05..f07e9fb 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -835,17 +835,17 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
+ 	}
+ 	defer querier.Close()
+ 
+-	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility)
++	var memory *estimatedMemory
++	if query.strictCompatibility {
++		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
++	}
++	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil)
+ 	prepareSpanTimer.Finish()
+ 
+ 	// Modify the offset of vector and matrix selectors for the @ modifier
+ 	// w.r.t. the start time since only 1 evaluation will be done on them.
+ 	setOffsetForAtModifier(timeMilliseconds(s.Start), s.Expr)
+ 	evalSpanTimer, ctxInnerEval := query.stats.GetSpanTimer(ctx, stats.InnerEvalTime, ng.metrics.queryInnerEval, ng.metrics.queryInnerEvalHistogram)
+-	var memory *estimatedMemory
+-	if query.strictCompatibility {
+-		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
+-	}
+ 	// Instant evaluation. This is executed as a range evaluation with one step.
+ 	if s.Start.Equal(s.End) && s.Interval == 0 {
+ 		start := timeMilliseconds(s.Start)
+@@ -1174,7 +1174,7 @@ func (ng *Engine) getLastSubqueryInterval(path []parser.Node) time.Duration {
+ 	return interval
+ }
+ 
+-func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility bool) {
++func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility, meterSteps bool) {
+ 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
+ 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
+ 	// the variable.
+@@ -1196,9 +1196,14 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
+ 				Func:  extractFuncFromPath(path),
+ 			}
+ 			if !n.Smoothed && !n.Anchored {
+-				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path)
++				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path, meterSteps)
+ 				hints.LookbackDelta = durationMilliseconds(s.LookbackDelta)
+ 				hints.SelectWindows = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
++				// The range reader can retain a point beyond its current window.
++				// Keep points in gaps and at the tail available to the meter.
++				if meterSteps && evalRange != 0 && (hints.EvalStep > hints.Range || hints.EvalEnd < end) {
++					hints.SelectWindows = false
++				}
+ 				hints.SelectLatest = evalRange == 0 && hints.SelectWindows
+ 			}
+ 			hints.By, hints.Grouping = extractGroupsFromPath(path)
+@@ -1282,13 +1287,21 @@ func (s *deferredSeriesSet) ExpandSeriesSet(ctx context.Context) ([]storage.Seri
+ // them from the fetch bounds. Subqueries align independently to their own step;
+ // @ fixes evaluation time and each original offset shifts that time once.
+ // go-graphite extension: patches/prometheus-select-grid.patch.
+-func (ng *Engine) selectorEvaluationGrid(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node) (int64, int64, int64) {
++func (ng *Engine) selectorEvaluationGrid(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node, meterSteps bool) (int64, int64, int64) {
+ 	start, end, step := timestamp.FromTime(s.Start), timestamp.FromTime(s.End), durationMilliseconds(s.Interval)
+ 	for _, node := range path {
+ 		subq, ok := node.(*parser.SubqueryExpr)
+ 		if !ok {
+ 			continue
+ 		}
++		if meterSteps {
++			g, _ := (memoryGrid{start, end, step}).subquery(subq, ng.noStepSubqueryIntervalFn)
++			start, end, step = g.start, g.end, g.interval
++			if end < start {
++				return start, end, step
++			}
++			continue
++		}
+ 		if step > 0 && end >= start {
+ 			end = start + (end-start)/step*step
+ 		}
+@@ -1426,8 +1439,8 @@ type evaluator struct {
+ 	strictCompatibility      bool
+ 	mqeMetadata              *mqeMetadataState
+ 	memory                   *estimatedMemory
+-	memoryExtraSubqueryStep  bool
+-	boundarySamples          map[*memoryPlanNode]map[string]memorySamples
++	memoryPlan               *memoryPlan
++	meterSamples             map[*memoryPlanNode]map[string]memorySamples
+ }
+ 
+ type mqeMetadataState struct {
+@@ -1474,11 +1487,20 @@ func (ev *evaluator) recover(expr parser.Expr, ws *annotations.Annotations, errp
+ func (ev *evaluator) Eval(ctx context.Context, expr parser.Expr) (v parser.Value, ws annotations.Annotations, err error) {
+ 	defer ev.recover(expr, &ws, &err)
+ 
+-	if m := ev.memory; m != nil && m.literalBinary != nil {
+-		m.slice(ev.numSteps(), memoryFloatPoint)
++	if m := ev.memory; m != nil {
++		if m.literalBinary != nil {
++			m.slice(ev.numSteps(), memoryFloatPoint)
++		}
++		if m.plan != nil {
++			ev.memoryPlan = m.plan
++			ev.memoryPlan.root.setGrid(memoryGrid{ev.startTimestamp, ev.endTimestamp, ev.interval}, ev.noStepSubqueryIntervalFn)
++		}
+ 	}
+ 	v, ws = ev.eval(ctx, expr)
+-	if m := ev.memory; m != nil && m.plan != nil {
++	if m := ev.memory; m != nil && !m.modeled() && m.instant && expr.Type() == parser.ValueTypeVector {
++		m.slice(len(v.(Matrix)), memoryVectorSample)
++	}
++	if m := ev.memory; m != nil && ev.memoryPlan != nil {
+ 		// The query takes ownership only after accounting succeeds.
+ 		accounted := false
+ 		defer func() {
+@@ -1489,12 +1511,12 @@ func (ev *evaluator) Eval(ctx context.Context, expr parser.Expr) (v parser.Value
+ 				}
+ 			}
+ 		}()
+-		m.consumePlan(ctx, ev)
++		// The evaluator meters the matrices it materializes. Replay the
++		// streaming operator lifetimes against a fresh copy of the same cap.
++		meter := estimatedMemory{limit: m.limit, instant: m.instant, plan: ev.memoryPlan}
++		meter.consumePlan(ctx, ev)
+ 		accounted = true
+ 	}
+-	if m := ev.memory; m != nil && !m.modeled() && m.instant && expr.Type() == parser.ValueTypeVector {
+-		m.slice(len(v.(Matrix)), memoryVectorSample)
+-	}
+ 	if ev.enableDelayedNameRemoval {
+ 		v = ev.cleanupMetricLabels(v)
+ 	}
+@@ -2368,23 +2390,8 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 	// attribute each subquery iteration to a parent step and drop iterations
+ 	// that fall in gaps between parent windows. The arrays don't escape this
+ 	// call.
+-	var memoryExtraSubqueryStep bool
+-	if m := ev.memory; m != nil {
+-		if m.plan != nil {
+-			// MQE evaluates an aligned lower bound even when it is the only
+-			// child step. The returned window still excludes that point.
+-			memoryExtraSubqueryStep = subqStart-subqInterval == subqLowerBound
+-			meterStart := subqStart
+-			if memoryExtraSubqueryStep {
+-				meterStart -= subqInterval
+-			}
+-			if node := m.plan.nodes[e]; node != nil && meterStart <= subqEnd {
+-				node.hasBoundary = memoryExtraSubqueryStep
+-				node.steps = int((subqEnd-meterStart)/subqInterval) + 1
+-			}
+-		} else if subqStart <= subqEnd {
+-			m.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
+-		}
++	if m := ev.memory; m != nil && subqStart <= subqEnd {
++		m.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
+ 	}
+ 	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
+ 	newEv := &evaluator{
+@@ -2406,7 +2413,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 		inSubquery:               true,
+ 		mqeMetadata:              ev.mqeMetadata,
+ 		memory:                   ev.memory,
+-		memoryExtraSubqueryStep:  memoryExtraSubqueryStep,
++		memoryPlan:               ev.memoryPlan,
+ 	}
+ 
+ 	if subqStart != ev.startTimestamp {
+@@ -2417,8 +2424,19 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 	}
+ 
+ 	res, ws := newEv.eval(ctx, e.Expr)
+-	if memoryExtraSubqueryStep {
+-		newEv.meterSubqueryStart(ctx, e.Expr, subqLowerBound)
++	if plan := ev.memoryPlan; plan != nil {
++		if node := plan.nodes[e]; node != nil && node.steps != 0 {
++			last := node.start + int64(node.steps-1)*subqInterval
++			if node.start < subqStart {
++				newEv.meterSubquerySteps(ctx, e.Expr, node.start, min(last, subqStart-subqInterval))
++			}
++			// Skip the steps the evaluator already visited, then account
++			// for any tail between its last step and the requested end.
++			evaluated := memoryGrid{subqStart, subqEnd, subqInterval}.steps()
++			if firstExtra := max(node.start, subqStart+int64(evaluated)*subqInterval); firstExtra <= last {
++				newEv.meterSubquerySteps(ctx, e.Expr, firstExtra, last)
++			}
++		}
+ 	}
+ 	ev.currentSamples = newEv.currentSamples
+ 	return res, childStats, ws
+@@ -2495,24 +2513,23 @@ func (ev *evaluator) evalSubquery(ctx context.Context, subq *parser.SubqueryExpr
+ 
+ // eval evaluates the given expression as the given AST expression node requires.
+ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+-	m := ev.memory
+-	if m == nil {
++	m, plan := ev.memory, ev.memoryPlan
++	if m == nil && plan == nil {
+ 		return ev.evalExpression(ctx, expr)
+ 	}
+-	if m.plan != nil {
+-		value, warnings := ev.evalExpression(ctx, expr)
+-		if mat, ok := value.(Matrix); ok {
+-			m.plan.record(ev, expr, mat)
+-		}
+-		return value, warnings
+-	}
+-	if m.modeled() {
+-		return ev.evalExpression(ctx, expr)
++	var base uint64
++	charge := m != nil && !m.modeled()
++	if charge {
++		base = m.used
+ 	}
+-	base := m.used
+ 	value, warnings := ev.evalExpression(ctx, expr)
+ 	if mat, ok := value.(Matrix); ok {
+-		m.matrixResult(ev, expr, mat, base)
++		if charge {
++			m.matrixResult(ev, expr, mat, base)
++		}
++		if plan != nil {
++			plan.record(ev, expr, mat)
++		}
+ 	}
+ 	return value, warnings
+ }
+diff --git a/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go b/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go
+index 01f18d6..cf1765c 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go
++++ b/vendor/github.com/prometheus/prometheus/promql/estimated_memory.go
+@@ -86,8 +86,8 @@ type estimatedMemory struct {
+ 	plan        *memoryPlan
+ 
+ 	// These root shapes can account in MQE's series order while the existing
+-	// evaluator computes the values. Expressions without a reservation plan
+-	// use the lifetimes of the evaluator's materialized inputs.
++	// evaluator computes the values. Compound expressions use the lifetimes
++	// of the evaluator's materialized inputs.
+ 	selector      *parser.VectorSelector
+ 	window        *parser.MatrixSelector
+ 	rangeCall     *parser.Call
+@@ -114,9 +114,6 @@ func newEstimatedMemory(limit uint64, expr parser.Expr, instant bool) *estimated
+ 		return nil
+ 	}
+ 	m := &estimatedMemory{limit: limit, instant: instant, plan: buildMemoryPlan(expr)}
+-	if m.plan != nil {
+-		return m
+-	}
+ 	switch e := unwrapMemoryExpr(expr).(type) {
+ 	case *parser.VectorSelector:
+ 		if !e.Smoothed {
+@@ -161,7 +158,9 @@ func newEstimatedMemory(limit uint64, expr parser.Expr, instant bool) *estimated
+ // These unary range functions need only the input window and the output
+ // points. Other functions can have additional state.
+ func (m *estimatedMemory) setRangeCall(e *parser.Call) bool {
+-	if memoryRangeFunction(e.Func.Name) {
++	switch e.Func.Name {
++	case "rate", "increase", "irate", "delta", "idelta", "sum_over_time", "avg_over_time",
++		"count_over_time", "present_over_time", "min_over_time", "max_over_time", "last_over_time", "resets":
+ 		if matrix, ok := unwrapMemoryExpr(e.Args[0]).(*parser.MatrixSelector); ok && meterRangeSelector(matrix) {
+ 			m.window, m.rangeCall = matrix, e
+ 			return true
+@@ -177,7 +176,7 @@ func meterRangeSelector(matrix *parser.MatrixSelector) bool {
+ }
+ 
+ func (m *estimatedMemory) modeled() bool {
+-	return m.plan != nil || m.selector != nil || m.window != nil
++	return m.selector != nil || m.window != nil
+ }
+ 
+ func (m *estimatedMemory) add(bytes uint64) uint64 {
+@@ -281,7 +280,7 @@ type memorySeries struct {
+ 
+ func (ev *evaluator) startMemorySeries(series []storage.Series, selector *parser.VectorSelector, window *parser.MatrixSelector, call *parser.Call) *memorySeries {
+ 	m := ev.memory
+-	if m == nil || m.plan != nil || ev.startTimestamp > ev.endTimestamp {
++	if m == nil || ev.startTimestamp > ev.endTimestamp {
+ 		return nil
+ 	}
+ 	if m.modeled() && (m.selector != selector || m.window != window || m.rangeCall != call) {
+diff --git a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+index adc1cbc..a061a96 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
++++ b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"slices"
+ 	"sort"
++	"strconv"
+ 
+ 	"github.com/prometheus/prometheus/model/histogram"
+ 	"github.com/prometheus/prometheus/model/labels"
+@@ -16,7 +17,7 @@ import (
+ 	"github.com/prometheus/prometheus/util/stats"
+ )
+ 
+-// A capped compound query uses the evaluator's samples and replays the
++// A capped query with a reservation plan uses evaluator samples to replay the
+ // reservation order of a series-at-a-time plan. The replay holds labels and
+ // sample counts, without retaining any of the evaluator's pooled slices.
+ type memoryPlan struct {
+@@ -146,7 +147,7 @@ func (p *memoryPlan) build(expr parser.Expr) (*memoryPlanNode, bool) {
+ 	var compound bool
+ 	switch e := expr.(type) {
+ 	case *parser.VectorSelector:
+-		if e.Timestamp != nil || e.Smoothed || e.Anchored {
++		if e.Smoothed || e.Anchored {
+ 			return nil, false
+ 		}
+ 	case *parser.BinaryExpr:
+@@ -167,18 +168,30 @@ func (p *memoryPlan) build(expr parser.Expr) (*memoryPlanNode, bool) {
+ 				return nil, false
+ 			}
+ 			children = []parser.Expr{vector}
++			_, directSelector := unwrapMemoryExpr(vector).(*parser.VectorSelector)
++			compound = !directSelector
+ 		}
+ 	case *parser.AggregateExpr:
+ 		if e.Op != parser.SUM && e.Op != parser.COUNT && e.Op != parser.GROUP {
+ 			return nil, false
+ 		}
+ 		children = []parser.Expr{e.Expr}
++		_, compound = unwrapMemoryExpr(e.Expr).(*parser.AggregateExpr)
+ 	case *parser.SubqueryExpr:
+-		if e.Timestamp != nil {
++		children = []parser.Expr{e.Expr}
++		compound = true
++	case *parser.StepInvariantExpr:
++		if e.Type() != parser.ValueTypeVector && e.Type() != parser.ValueTypeMatrix {
+ 			return nil, false
+ 		}
+ 		children = []parser.Expr{e.Expr}
++		compound = true
+ 	case *parser.Call:
++		if e.Func.Name == "label_replace" {
++			children = []parser.Expr{e.Args[0]}
++			compound = true
++			break
++		}
+ 		if len(e.Args) != 1 || !memoryRangeFunction(e.Func.Name) {
+ 			return nil, false
+ 		}
+@@ -186,10 +199,11 @@ func (p *memoryPlan) build(expr parser.Expr) (*memoryPlanNode, bool) {
+ 		case *parser.SubqueryExpr:
+ 			children = []parser.Expr{arg}
+ 		case *parser.MatrixSelector:
+-			if !meterRangeSelector(arg) || arg.VectorSelector.(*parser.VectorSelector).Timestamp != nil {
++			if !meterRangeSelector(arg) {
+ 				return nil, false
+ 			}
+ 			n.window = arg
++			compound = true
+ 		default:
+ 			return nil, false
+ 		}
+@@ -232,37 +246,98 @@ func memoryRangeFunction(name string) bool {
+ }
+ 
+ func (p *memoryPlan) share(n *memoryPlanNode, seen map[string]*memoryPlanNode, grid string) {
+-	if subquery, ok := n.expr.(*parser.SubqueryExpr); ok {
+-		grid += "/" + subquery.Range.String() + ":" + subquery.Step.String() + ":" + subquery.OriginalOffset.String()
+-	} else {
+-		key := grid + "|" + n.expr.String()
+-		// Offset and matcher order are part of the selector's identity. The
+-		// parser's string representation canonicalizes matcher order.
+-		if first := seen[key]; first != nil {
+-			if first.shared == nil {
+-				first.shared = &memorySharedSource{node: first, positions: []int{0}}
+-			}
+-			n.shared = first.shared
+-			n.consumer = len(n.shared.positions)
+-			n.shared.positions = append(n.shared.positions, 0)
++	switch expr := n.expr.(type) {
++	case *parser.SubqueryExpr:
++		grid += "/" + expr.Range.String() + ":" + expr.Step.String() + ":" + expr.OriginalOffset.String()
++		if expr.Timestamp != nil {
++			grid += "@" + strconv.FormatInt(*expr.Timestamp, 10)
++		}
++	case *parser.StepInvariantExpr:
++		if n.share(seen, grid+"|fixed:"+expr.String()) {
++			return
++		}
++		grid += "/fixed"
++	default:
++		// The parser's string representation canonicalizes matcher order.
++		if n.share(seen, grid+"|"+expr.String()) {
+ 			return
+ 		}
+-		seen[key] = n
+ 	}
+ 	for _, child := range n.children {
+ 		p.share(child, seen, grid)
+ 	}
+ }
+ 
+-// Read the boundary once from already expanded selector inputs. It is
+-// used solely for reservation lifetimes and is absent from the returned range.
+-func (ev *evaluator) meterSubqueryStart(ctx context.Context, expr parser.Expr, start int64) {
++// share returns true when an earlier node already owns this source.
++func (n *memoryPlanNode) share(seen map[string]*memoryPlanNode, key string) bool {
++	first := seen[key]
++	if first == nil {
++		seen[key] = n
++		return false
++	}
++	if first.shared == nil {
++		first.shared = &memorySharedSource{node: first, positions: []int{0}}
++	}
++	n.shared = first.shared
++	n.consumer = len(n.shared.positions)
++	n.shared.positions = append(n.shared.positions, 0)
++	return true
++}
++
++type memoryGrid struct {
++	start, end, interval int64
++}
++
++func (g memoryGrid) steps() int {
++	if g.end < g.start {
++		return 0
++	}
++	return int((g.end-g.start)/g.interval) + 1
++}
++
++func (g memoryGrid) subquery(expr *parser.SubqueryExpr, defaultStep func(int64) int64) (memoryGrid, bool) {
++	if expr.Timestamp != nil {
++		g.start, g.end = *expr.Timestamp, *expr.Timestamp
++	}
++	width := durationMilliseconds(expr.Range)
++	offset := durationMilliseconds(expr.OriginalOffset)
++	lower := g.start - offset - width
++	step := durationMilliseconds(expr.Step)
++	if step == 0 {
++		step = defaultStep(width)
++	}
++	start := step * (lower / step)
++	if start < lower {
++		start += step
++	}
++	return memoryGrid{start: start, end: g.end - offset, interval: step}, start == lower
++}
++
++func (n *memoryPlanNode) setGrid(g memoryGrid, defaultStep func(int64) int64) {
++	if expr, subquery := n.expr.(*parser.SubqueryExpr); subquery {
++		g, n.hasBoundary = g.subquery(expr, defaultStep)
++	}
++	n.start, n.interval, n.steps = g.start, g.interval, g.steps()
++	if _, fixed := n.expr.(*parser.StepInvariantExpr); fixed {
++		g.end, g.interval = g.start, 1
++	}
++	for _, child := range n.children {
++		child.setGrid(g, defaultStep)
++	}
++}
++
++// Observe only the extra steps used by the meter. The returned samples,
++// stats and warnings come from the original evaluator window.
++func (ev *evaluator) meterSubquerySteps(ctx context.Context, expr parser.Expr, start, end int64) {
+ 	empty := ev.endTimestamp < ev.startTimestamp
+ 	ready := true
+ 	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+ 		switch n := node.(type) {
+-		case *parser.SubqueryExpr, *parser.Call:
++		case *parser.SubqueryExpr, *parser.StepInvariantExpr:
+ 			ready = false
++		case *parser.Call:
++			node := ev.memoryPlan.nodes[n]
++			ready = ready && node != nil && (node.window != nil || n.Func.Name == "label_replace")
+ 		case *parser.VectorSelector:
+ 			ready = ready && (empty || n.Series != nil)
+ 		}
+@@ -272,23 +347,20 @@ func (ev *evaluator) meterSubqueryStart(ctx context.Context, expr parser.Expr, s
+ 		return
+ 	}
+ 	probe := *ev
+-	probe.startTimestamp, probe.endTimestamp = start, start
++	probe.startTimestamp, probe.endTimestamp = start, end
+ 	probe.currentSamples = 0
+ 	probe.samplesStats = stats.NewQuerySamples(false)
+ 	probe.mqeMetadata = nil
+-	probe.memoryExtraSubqueryStep = false
+-	probe.boundarySamples = make(map[*memoryPlanNode]map[string]memorySamples)
++	probe.memory = nil
++	probe.meterSamples = make(map[*memoryPlanNode]map[string]memorySamples)
+ 	if !probe.observeBoundary(ctx, expr) {
+ 		return
+ 	}
+-	for node, boundary := range probe.boundarySamples {
+-		if empty {
+-			node.steps, node.start, node.interval = 1, start, ev.interval
+-		}
++	for node, series := range probe.meterSamples {
+ 		if node.samples == nil {
+-			node.samples = make(map[string]memorySamples, len(boundary))
++			node.samples = make(map[string]memorySamples, len(series))
+ 		}
+-		for key, extra := range boundary {
++		for key, extra := range series {
+ 			points := node.samples[key]
+ 			points.floats = points.floats.union(extra.floats)
+ 			points.histograms = points.histograms.union(extra.histograms)
+@@ -317,29 +389,18 @@ func (p *memoryPlan) record(ev *evaluator, expr parser.Expr, mat Matrix) {
+ 	if _, subquery := expr.(*parser.SubqueryExpr); subquery {
+ 		return
+ 	}
+-	if ev.boundarySamples != nil {
+-		boundary := make(map[string]memorySamples, len(mat))
+-		for _, series := range mat {
+-			boundary[memoryLabelKey(series.Metric)] = memorySamples{
+-				floats:     memorySampleSet{count: len(series.Floats)},
+-				histograms: memorySampleSet{count: len(series.Histograms)},
+-			}
+-		}
+-		ev.boundarySamples[n] = boundary
+-		return
+-	}
+-	n.steps, n.start, n.interval = ev.numSteps(), ev.startTimestamp, ev.interval
+-	if ev.memoryExtraSubqueryStep {
+-		n.steps++
+-		n.start -= n.interval
+-	}
+-	n.samples = make(map[string]memorySamples, len(mat))
++	seriesSamples := make(map[string]memorySamples, len(mat))
+ 	for _, series := range mat {
+-		n.samples[memoryLabelKey(series.Metric)] = memorySamples{
++		seriesSamples[memoryLabelKey(series.Metric)] = memorySamples{
+ 			floats:     measureSampleSet(series.Floats, func(s FPoint) int64 { return s.T }, n.start, n.interval),
+ 			histograms: measureSampleSet(series.Histograms, func(s HPoint) int64 { return s.T }, n.start, n.interval),
+ 		}
+ 	}
++	if ev.meterSamples != nil {
++		ev.meterSamples[n] = seriesSamples
++	} else {
++		n.samples = seriesSamples
++	}
+ }
+ 
+ // Stream metadata belongs to the parent. close returns only the stream's
+@@ -384,6 +445,10 @@ func (m *estimatedMemory) consumePlan(ctx context.Context, ev *evaluator) {
+ 	root := m.plan.root
+ 	root.prepare(m)
+ 	stream := root.open(m)
++	matrixRoot := root
++	if _, fixed := root.expr.(*parser.StepInvariantExpr); fixed {
++		matrixRoot = root.children[0]
++	}
+ 	var resultAllocated bool
+ 	for i := range stream.metadata {
+ 		if i%128 == 0 {
+@@ -395,7 +460,7 @@ func (m *estimatedMemory) consumePlan(ctx context.Context, ev *evaluator) {
+ 		if root.expr.Type() == parser.ValueTypeMatrix {
+ 			// A matrix result copies each window, while the subquery still
+ 			// holds the child operator's current points.
+-			if root.hasBoundary {
++			if matrixRoot.hasBoundary {
+ 				d.samples = memorySamples{floats: d.samples.floats.withoutBoundary(), histograms: d.samples.histograms.withoutBoundary()}
+ 			}
+ 			m.data(d.samples, sampleCount)
+@@ -446,7 +511,12 @@ func (n *memoryPlanNode) openSource(m *estimatedMemory) memoryStream {
+ 		return n.group(m, e)
+ 	case *parser.SubqueryExpr:
+ 		return n.subquery(m)
++	case *parser.StepInvariantExpr:
++		return n.repeat(m)
+ 	case *parser.Call:
++		if e.Func.Name == "label_replace" {
++			return n.replaceLabels(m, e)
++		}
+ 		return n.windowCall(m, e)
+ 	}
+ 	panic("unsupported estimated memory plan node")
+@@ -1298,6 +1368,42 @@ func (n *memoryPlanNode) prepare(m *estimatedMemory) {
+ 	}
+ }
+ 
++func (n *memoryPlanNode) repeat(m *estimatedMemory) memoryStream {
++	child := n.children[0].open(m)
++	if n.steps <= 1 || n.expr.Type() == parser.ValueTypeMatrix {
++		return child
++	}
++	next := child.next
++	i := 0
++	child.next = func() memoryData {
++		in := next()
++		out := m.data(n.samples[memoryLabelKey(child.metadata[i])], func(memorySampleSet) int { return n.steps })
++		i++
++		m.release(in.size())
++		return out
++	}
++	return child
++}
++
++func (n *memoryPlanNode) replaceLabels(m *estimatedMemory, e *parser.Call) memoryStream {
++	child := n.children[0].open(m)
++	replacement := parseLabelReplacement(e)
++	lb := labels.NewBuilder(labels.EmptyLabels())
++	ls := make([]labels.Labels, len(child.metadata))
++	for i, old := range child.metadata {
++		var replaced bool
++		ls[i], replaced = replacement.apply(lb, old)
++		if replaced {
++			bytes := memoryLabels(old)
++			m.release(bytes)
++			child.metaBytes -= bytes
++			child.metaBytes += m.add(memoryLabels(ls[i]))
++		}
++	}
++	child.metadata = ls
++	return m.deduplicate(child)
++}
++
+ func (n *memoryPlanNode) windowCall(m *estimatedMemory, e *parser.Call) memoryStream {
+ 	if n.window != nil {
+ 		return n.selectorWindowCall(m, e.Func.Name)
+@@ -1348,7 +1454,11 @@ func (n *memoryPlanNode) selectorWindowCall(m *estimatedMemory, name string) mem
+ 		cursor.reset(series[i])
+ 		i++
+ 		out := memoryData{samples: samples}
+-		end := n.start - durationMilliseconds(sel.Offset)
++		end := n.start
++		if sel.Timestamp != nil {
++			end = *sel.Timestamp
++		}
++		end -= durationMilliseconds(sel.OriginalOffset)
+ 		width := durationMilliseconds(n.window.Range)
+ 		for step := 0; step < n.steps; step++ {
+ 			cursor.advance(end-width, end)
+diff --git a/vendor/github.com/prometheus/prometheus/promql/functions.go b/vendor/github.com/prometheus/prometheus/promql/functions.go
+index 9f11fa8..c41373c 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/functions.go
++++ b/vendor/github.com/prometheus/prometheus/promql/functions.go
+@@ -2573,48 +2573,52 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
+ }
+ 
+ // label_replace function operates only on series; does not look at timestamps or values.
+-func (ev *evaluator) evalLabelReplace(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
+-	args := expr.Args
+-	var (
+-		dst      = stringFromArg(args[1])
+-		repl     = stringFromArg(args[2])
+-		src      = stringFromArg(args[3])
+-		regexStr = stringFromArg(args[4])
+-	)
++type labelReplacement struct {
++	dst, src, replacement string
++	regex                 *regexp.Regexp
++}
+ 
++func parseLabelReplacement(expr *parser.Call) labelReplacement {
++	args := expr.Args
++	regexStr := stringFromArg(args[4])
+ 	regex, err := regexp.Compile("^(?s:" + regexStr + ")$")
+ 	if err != nil {
+ 		panic(fmt.Errorf("invalid regular expression in label_replace(): %s", regexStr))
+ 	}
++	dst := stringFromArg(args[1])
+ 	if !model.UTF8Validation.IsValidLabelName(dst) {
+ 		panic(fmt.Errorf("invalid destination label name in label_replace(): %s", dst))
+ 	}
++	return labelReplacement{dst: dst, src: stringFromArg(args[3]), replacement: stringFromArg(args[2]), regex: regex}
++}
+ 
+-	val, ws := ev.eval(ctx, args[0])
++func (r labelReplacement) apply(lb *labels.Builder, ls labels.Labels) (labels.Labels, bool) {
++	src := ls.Get(r.src)
++	indexes := r.regex.FindStringSubmatchIndex(src)
++	if indexes == nil {
++		return ls, false
++	}
++	lb.Reset(ls)
++	lb.Set(r.dst, string(r.regex.ExpandString(nil, r.replacement, src, indexes)))
++	return lb.Labels(), true
++}
++
++func (ev *evaluator) evalLabelReplace(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
++	replacement := parseLabelReplacement(expr)
++	val, ws := ev.eval(ctx, expr.Args[0])
+ 	matrix := val.(Matrix)
+ 	lb := labels.NewBuilder(labels.EmptyLabels())
+ 	ev.mqeTransformMetadata(expr, func(ls labels.Labels) labels.Labels {
+-		srcVal := ls.Get(src)
+-		if indexes := regex.FindStringSubmatchIndex(srcVal); indexes != nil {
+-			lb.Reset(ls)
+-			lb.Set(dst, string(regex.ExpandString(nil, repl, srcVal, indexes)))
+-			return lb.Labels()
+-		}
+-		return ls
++		out, _ := replacement.apply(lb, ls)
++		return out
+ 	})
+ 
+-	for i, el := range matrix {
+-		srcVal := el.Metric.Get(src)
+-		indexes := regex.FindStringSubmatchIndex(srcVal)
+-		if indexes != nil { // Only replace when regexp matches.
+-			res := regex.ExpandString([]byte{}, repl, srcVal, indexes)
+-			lb.Reset(el.Metric)
+-			lb.Set(dst, string(res))
+-			matrix[i].Metric = lb.Labels()
+-			if dst == model.MetricNameLabel {
++	for i := range matrix {
++		ls, replaced := replacement.apply(lb, matrix[i].Metric)
++		if replaced {
++			matrix[i].Metric = ls
++			if replacement.dst == model.MetricNameLabel {
+ 				matrix[i].DropName = false
+-			} else {
+-				matrix[i].DropName = el.DropName
+ 			}
+ 		}
+ 	}
