@@ -498,7 +498,7 @@ func extrapolatedRate(vals Matrix, args parser.Expressions, enh *EvalNodeHelper,
 		}
 		if len(samples.Histograms) > 1 {
 			resultHistogram, newAnnos = histogramRate(samples.Histograms, startTimestamps, isCounter,
-				samples.Metric, args[0].PositionRange())
+				samples.Metric, args[0].PositionRange(), enh.strictCompatibility)
 			annos.Merge(newAnnos)
 			if resultHistogram == nil {
 				// The histograms are not compatible with each other.
@@ -643,6 +643,7 @@ func histogramRate(
 	isCounter bool,
 	labels labels.Labels,
 	pos posrange.PositionRange,
+	strict bool,
 ) (*histogram.FloatHistogram, annotations.Annotations) {
 	var (
 		prev               = points[0].H
@@ -655,9 +656,7 @@ func histogramRate(
 		return nil, annos.Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
 	}
 
-	// We check for gauge type histograms in the loop below, but the loop
-	// below does not run on the first and last point, so check the first
-	// and last point now.
+	// Check the first and last point before subtracting them.
 	if isCounter && (prev.CounterResetHint == histogram.GaugeType || last.CounterResetHint == histogram.GaugeType) {
 		// TODO(start-timestamps): for delta histograms, we plan to use Gauge counter reset hint,
 		// while the reset will be indicated via a start timestamp. This will be an expected usage pattern,
@@ -671,7 +670,7 @@ func histogramRate(
 	// bucket layout of the 1st sample because we do not need to look at it.
 	if isCounter {
 		second := points[1].H
-		if second != nil && (len(startTimestamps) > 1 && isStartTimestampReset(startTimestamps[0], points[0].T, startTimestamps[1], points[1].T) || second.DetectReset(prev)) {
+		if second != nil && (len(startTimestamps) > 1 && isStartTimestampReset(startTimestamps[0], points[0].T, startTimestamps[1], points[1].T) || histogramReset(second, prev, strict)) {
 			prev = &histogram.FloatHistogram{}
 			prev.Schema = second.Schema
 			prev.CustomValues = second.CustomValues
@@ -683,37 +682,40 @@ func histogramRate(
 		return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
 	}
 
-	// First iteration to find out two things:
-	// - What's the smallest relevant schema?
-	// - Are all data points histograms?
 	minSchema := min(last.Schema, prev.Schema)
-	for _, currPoint := range points[1 : len(points)-1] {
-		curr := currPoint.H
-		if curr == nil {
-			return nil, annotations.New().Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
-		}
-		if !isCounter {
-			continue
-		}
-		if curr.CounterResetHint == histogram.GaugeType {
-			annos.Add(annotations.NewNativeHistogramNotCounterWarning(getMetricName(labels), pos))
-		}
-		if curr.Schema < minSchema {
-			minSchema = curr.Schema
-		}
-		if curr.UsesCustomBuckets() != usingCustomBuckets {
-			return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+	if !strict {
+		for _, currPoint := range points[1 : len(points)-1] {
+			curr := currPoint.H
+			if curr == nil {
+				return nil, annotations.New().Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
+			}
+			if !isCounter {
+				continue
+			}
+			if curr.CounterResetHint == histogram.GaugeType {
+				annos.Add(annotations.NewNativeHistogramNotCounterWarning(getMetricName(labels), pos))
+			}
+			if curr.Schema < minSchema {
+				minSchema = curr.Schema
+			}
+			if curr.UsesCustomBuckets() != usingCustomBuckets {
+				return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+			}
 		}
 	}
-
 	h := last.CopyToSchema(minSchema)
 	// This subtraction may deliberately include conflicting counter resets.
 	// Counter resets are treated explicitly in this function, so the
 	// information about conflicting counter resets is ignored here.
-	_, _, nhcbBoundsReconciled, err := h.Sub(prev)
+	_, _, nhcbBoundsReconciled, err := histogramSub(h, prev, strict)
 	if err != nil {
 		if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
-			return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+			if !strict {
+				annos = nil
+			}
+			return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+		} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
+			return nil, annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(labels), pos))
 		}
 	}
 	if nhcbBoundsReconciled {
@@ -721,10 +723,12 @@ func histogramRate(
 	}
 
 	if isCounter {
-		// Second iteration to deal with counter resets.
 		var overlapDetected bool
 		for i, currPoint := range points[1:] {
 			curr := currPoint.H
+			if strict && curr == nil {
+				return nil, annos.Add(annotations.NewMixedFloatsHistogramsWarning(getMetricName(labels), pos))
+			}
 			// Warn once per series if start timestamp overlap detected.
 			if !overlapDetected && i+1 < len(startTimestamps) {
 				if checkStartTimeOverlap(startTimestamps[i], points[i].T, startTimestamps[i+1]) {
@@ -734,16 +738,32 @@ func histogramRate(
 				}
 			}
 			// Check start timestamps first since it's potentially cheaper.
-			if i+1 < len(startTimestamps) && isStartTimestampReset(startTimestamps[i], points[i].T, startTimestamps[i+1], currPoint.T) || curr.DetectReset(prev) {
+			if i+1 < len(startTimestamps) && isStartTimestampReset(startTimestamps[i], points[i].T, startTimestamps[i+1], currPoint.T) || histogramReset(curr, prev, strict) {
 				// Counter reset conflict ignored here for the same reason as above.
-				_, _, nhcbBoundsReconciled, err := h.Add(prev)
+				_, _, nhcbBoundsReconciled, err := histogramAdd(h, prev, strict)
 				if err != nil {
 					if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
-						return nil, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+						if !strict {
+							annos = nil
+						}
+						return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+					} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
+						return nil, annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(labels), pos))
 					}
 				}
 				if nhcbBoundsReconciled {
 					annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(pos, annotations.HistogramAdd))
+				}
+			}
+			if strict {
+				if curr.UsesCustomBuckets() != usingCustomBuckets {
+					return nil, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(labels), pos))
+				}
+				if curr.Schema < minSchema {
+					minSchema = curr.Schema
+				}
+				if curr.CounterResetHint == histogram.GaugeType {
+					annos.Add(annotations.NewNativeHistogramNotCounterWarning(getMetricName(labels), pos))
 				}
 			}
 			prev = curr
@@ -752,6 +772,9 @@ func histogramRate(
 		annos.Add(annotations.NewNativeHistogramNotGaugeWarning(getMetricName(labels), pos))
 	}
 
+	if strict && h.Schema != minSchema {
+		h = h.CopyToSchema(minSchema)
+	}
 	h.CounterResetHint = histogram.GaugeType
 	return h.Compact(0), annos
 }
@@ -921,14 +944,16 @@ func instantValue(vals Matrix, args parser.Expressions, enh *EvalNodeHelper, isR
 		if !isRate && (ss[1].H.CounterResetHint != histogram.GaugeType || ss[0].H.CounterResetHint != histogram.GaugeType) {
 			annos.Add(annotations.NewNativeHistogramNotGaugeWarning(getMetricName(samples.Metric), args.PositionRange()))
 		}
-		if !isRate || (!isStartTimestampReset(ss[0].ST, ss[0].T, ss[1].ST, ss[1].T) && !ss[1].H.DetectReset(ss[0].H)) {
+		if !isRate || (!isStartTimestampReset(ss[0].ST, ss[0].T, ss[1].ST, ss[1].T) && !histogramReset(ss[1].H, ss[0].H, enh.strictCompatibility)) {
 			// This subtraction may deliberately include conflicting
 			// counter resets. Counter resets are treated explicitly
 			// in this function, so the information about
 			// conflicting counter resets is ignored here.
-			_, _, nhcbBoundsReconciled, err := resultSample.H.Sub(ss[0].H)
+			_, _, nhcbBoundsReconciled, err := histogramSub(resultSample.H, ss[0].H, enh.strictCompatibility)
 			if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
 				return out, annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(samples.Metric), args.PositionRange()))
+			} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
+				return out, annos.Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(samples.Metric), args.PositionRange()))
 			}
 			if nhcbBoundsReconciled {
 				annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(args.PositionRange(), annotations.HistogramSub))
@@ -1043,21 +1068,50 @@ func filterFloats(v Vector) Vector {
 }
 
 // === sort(node parser.ValueTypeVector) (Vector, Annotations) ===
-func funcSort(vectorVals []Vector, _ Matrix, _ parser.Expressions, _ *EvalNodeHelper) (Vector, annotations.Annotations) {
-	// NaN should sort to the bottom, so take descending sort with NaN first and
-	// reverse it.
-	byValueSorter := vectorByReverseValueHeap(filterFloats(vectorVals[0]))
-	sort.Sort(sort.Reverse(byValueSorter))
-	return Vector(byValueSorter), nil
+func funcSort(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+	if !enh.strictCompatibility {
+		// NaN should sort to the bottom, so take descending sort with NaN first and
+		// reverse it.
+		byValueSorter := vectorByReverseValueHeap(filterFloats(vectorVals[0]))
+		sort.Sort(sort.Reverse(byValueSorter))
+		return Vector(byValueSorter), nil
+	}
+	sorter := mqeValueSorter{vectorByValueHeap: vectorByValueHeap(filterFloats(vectorVals[0]))}
+	sort.Sort(sorter)
+	return Vector(sorter.vectorByValueHeap), nil
 }
 
 // === sortDesc(node parser.ValueTypeVector) (Vector, Annotations) ===
-func funcSortDesc(vectorVals []Vector, _ Matrix, _ parser.Expressions, _ *EvalNodeHelper) (Vector, annotations.Annotations) {
-	// NaN should sort to the bottom, so take ascending sort with NaN first and
-	// reverse it.
-	byValueSorter := vectorByValueHeap(filterFloats(vectorVals[0]))
-	sort.Sort(sort.Reverse(byValueSorter))
-	return Vector(byValueSorter), nil
+func funcSortDesc(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+	if !enh.strictCompatibility {
+		// NaN should sort to the bottom, so take ascending sort with NaN first and
+		// reverse it.
+		byValueSorter := vectorByValueHeap(filterFloats(vectorVals[0]))
+		sort.Sort(sort.Reverse(byValueSorter))
+		return Vector(byValueSorter), nil
+	}
+	sorter := mqeValueSorter{vectorByValueHeap: vectorByValueHeap(filterFloats(vectorVals[0])), descending: true}
+	sort.Sort(sorter)
+	return Vector(sorter.vectorByValueHeap), nil
+}
+
+type mqeValueSorter struct {
+	vectorByValueHeap
+	descending bool
+}
+
+func (s mqeValueSorter) Less(i, j int) bool {
+	a, b := s.vectorByValueHeap[i].F, s.vectorByValueHeap[j].F
+	if math.IsNaN(a) {
+		return false
+	}
+	if math.IsNaN(b) {
+		return true
+	}
+	if s.descending {
+		return a > b
+	}
+	return a < b
 }
 
 // === sort_by_label(vector parser.ValueTypeVector, label parser.ValueTypeString...) (Vector, Annotations) ===
@@ -1266,70 +1320,92 @@ func funcAvgOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 				}
 			}()
 
-			var (
-				sum                  = s.Histograms[0].H.Copy()
-				mean, kahanC         *histogram.FloatHistogram
-				count                = 1.
-				incrementalMean      bool
-				nhcbBoundsReconciled bool
-				err                  error
-			)
-			trackCounterReset(sum)
-			for i, h := range s.Histograms[1:] {
-				trackCounterReset(h.H)
-				count = float64(i + 2)
-				if !incrementalMean {
-					sumCopy := sum.Copy()
-					var cCopy *histogram.FloatHistogram
-					if kahanC != nil {
-						cCopy = kahanC.Copy()
+			if !enh.strictCompatibility {
+				var (
+					sum                  = s.Histograms[0].H.Copy()
+					mean, kahanC         *histogram.FloatHistogram
+					count                = 1.
+					incrementalMean      bool
+					nhcbBoundsReconciled bool
+					err                  error
+				)
+				trackCounterReset(sum)
+				for i, h := range s.Histograms[1:] {
+					trackCounterReset(h.H)
+					count = float64(i + 2)
+					if !incrementalMean {
+						sumCopy := sum.Copy()
+						var cCopy *histogram.FloatHistogram
+						if kahanC != nil {
+							cCopy = kahanC.Copy()
+						}
+						cCopy, _, nhcbBoundsReconciled, err = sumCopy.KahanAdd(h.H, cCopy)
+						if err != nil {
+							return sumCopy.Div(count), err
+						}
+						if nhcbBoundsReconciled {
+							nhcbBoundsReconciledSeen = true
+						}
+						if !sumCopy.HasOverflow() {
+							sum, kahanC = sumCopy, cCopy
+							continue
+						}
+						incrementalMean = true
+						mean = sum.Copy().Div(count - 1)
+						if kahanC != nil {
+							kahanC.Div(count - 1)
+						}
 					}
-					cCopy, _, nhcbBoundsReconciled, err = sumCopy.KahanAdd(h.H, cCopy)
+					q := (count - 1) / count
+					if kahanC != nil {
+						kahanC.Mul(q)
+					}
+					toAdd := h.H.Copy().Div(count)
+					kahanC, _, nhcbBoundsReconciled, err = mean.Mul(q).KahanAdd(toAdd, kahanC)
 					if err != nil {
-						return sumCopy.Div(count), err
+						return mean, err
 					}
 					if nhcbBoundsReconciled {
 						nhcbBoundsReconciledSeen = true
 					}
-					if !sumCopy.HasOverflow() {
-						sum, kahanC = sumCopy, cCopy
-						continue
-					}
-					incrementalMean = true
-					mean = sum.Copy().Div(count - 1)
+				}
+				if incrementalMean {
 					if kahanC != nil {
-						kahanC.Div(count - 1)
+						_, _, _, err := mean.Add(kahanC)
+						return mean, err
 					}
+					return mean, nil
 				}
-				q := (count - 1) / count
 				if kahanC != nil {
-					kahanC.Mul(q)
+					_, _, _, err := sum.Div(count).Add(kahanC.Div(count))
+					return sum, err
 				}
-				toAdd := h.H.Copy().Div(count)
-				kahanC, _, nhcbBoundsReconciled, err = mean.Mul(q).KahanAdd(toAdd, kahanC)
+				return sum.Div(count), nil
+			}
+			mean := s.Histograms[0].H.Copy()
+			trackCounterReset(mean)
+			for i, h := range s.Histograms[1:] {
+				trackCounterReset(h.H)
+				count := float64(i + 2)
+				contribution := h.H.Copy().Div(count)
+				_, _, reconciled, err := histogramSub(contribution, mean.Copy().Div(count), true)
 				if err != nil {
 					return mean, err
 				}
-				if nhcbBoundsReconciled {
-					nhcbBoundsReconciledSeen = true
-				}
-			}
-			if incrementalMean {
-				if kahanC != nil {
-					_, _, _, err := mean.Add(kahanC)
+				nhcbBoundsReconciledSeen = nhcbBoundsReconciledSeen || reconciled
+				_, _, reconciled, err = mean.Add(contribution)
+				if err != nil {
 					return mean, err
 				}
-				return mean, nil
+				nhcbBoundsReconciledSeen = nhcbBoundsReconciledSeen || reconciled
 			}
-			if kahanC != nil {
-				_, _, _, err := sum.Div(count).Add(kahanC.Div(count))
-				return sum, err
-			}
-			return sum.Div(count), nil
+			return mean, nil
 		})
 		if err != nil {
 			if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
 				return enh.Out, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
+			} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
+				return enh.Out, annotations.New().Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
 			}
 		}
 		return vec, annos
@@ -1357,11 +1433,21 @@ func funcAvgOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 				mean = sum / (count - 1)
 				kahanC /= (count - 1)
 			}
-			q := (count - 1) / count
-			mean, kahanC = kahansum.Inc(f.F/count, q*mean, q*kahanC)
+			if !enh.strictCompatibility {
+				q := (count - 1) / count
+				mean, kahanC = kahansum.Inc(f.F/count, q*mean, q*kahanC)
+				continue
+			}
+			if math.IsInf(mean, 0) && (math.IsInf(f.F, 0) && (mean > 0) == (f.F > 0) || !math.IsInf(f.F, 0) && !math.IsNaN(f.F)) {
+				continue
+			}
+			mean, kahanC = kahansum.Inc(f.F/count-(mean+kahanC)/count, mean, kahanC)
 		}
 		if incrementalMean {
 			return mean + kahanC
+		}
+		if enh.strictCompatibility {
+			return (sum + kahanC) / count
 		}
 		return sum/count + kahanC/count
 	}), nil
@@ -1450,9 +1536,7 @@ func funcMadOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 	return aggrOverTime(matrixVal, enh, func(s Series) float64 {
 		values := make(vectorByValueHeap, 0, len(s.Floats))
 		for _, f := range s.Floats {
-			// A NaN sample makes the median, and therefore the deviation,
-			// undefined, so propagate NaN rather than silently dropping it.
-			if math.IsNaN(f.F) {
+			if !enh.strictCompatibility && math.IsNaN(f.F) {
 				return math.NaN()
 			}
 			values = append(values, Sample{F: f.F})
@@ -1610,7 +1694,11 @@ func funcSumOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 			)
 			for _, h := range s.Histograms[1:] {
 				trackCounterReset(h.H)
-				comp, _, nhcbBoundsReconciled, err = sum.KahanAdd(h.H, comp)
+				if enh.strictCompatibility {
+					sum, _, nhcbBoundsReconciled, err = histogramAdd(sum, h.H, true)
+				} else {
+					comp, _, nhcbBoundsReconciled, err = sum.KahanAdd(h.H, comp)
+				}
 				if err != nil {
 					return sum, err
 				}
@@ -1632,6 +1720,8 @@ func funcSumOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 		if err != nil {
 			if errors.Is(err, histogram.ErrHistogramsIncompatibleSchema) {
 				return enh.Out, annotations.New().Add(annotations.NewMixedExponentialCustomHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
+			} else if errors.Is(err, histogram.ErrHistogramsIncompatibleBounds) {
+				return enh.Out, annotations.New().Add(annotations.NewIncompatibleCustomBucketsHistogramsWarning(getMetricName(firstSeries.Metric), args[0].PositionRange()))
 			}
 		}
 		return vec, annos
@@ -2416,7 +2506,7 @@ func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eval
 		case prevSample.H != nil && curSample.H == nil, prevSample.H == nil && curSample.H != nil:
 			resets++
 		case prevSample.H != nil && curSample.H != nil:
-			if isStartTimestampReset(prevST, prevSample.T, curST, curSample.T) || curSample.H.DetectReset(prevSample.H) {
+			if isStartTimestampReset(prevST, prevSample.T, curST, curSample.T) || histogramReset(curSample.H, prevSample.H, enh.strictCompatibility) {
 				resets++
 			}
 		}
@@ -2480,7 +2570,8 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 }
 
 // label_replace function operates only on series; does not look at timestamps or values.
-func (ev *evaluator) evalLabelReplace(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
+func (ev *evaluator) evalLabelReplace(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
+	args := expr.Args
 	var (
 		dst      = stringFromArg(args[1])
 		repl     = stringFromArg(args[2])
@@ -2499,6 +2590,15 @@ func (ev *evaluator) evalLabelReplace(ctx context.Context, args parser.Expressio
 	val, ws := ev.eval(ctx, args[0])
 	matrix := val.(Matrix)
 	lb := labels.NewBuilder(labels.EmptyLabels())
+	ev.mqeTransformMetadata(expr, func(ls labels.Labels) labels.Labels {
+		srcVal := ls.Get(src)
+		if indexes := regex.FindStringSubmatchIndex(srcVal); indexes != nil {
+			lb.Reset(ls)
+			lb.Set(dst, string(regex.ExpandString(nil, repl, srcVal, indexes)))
+			return lb.Labels()
+		}
+		return ls
+	})
 
 	for i, el := range matrix {
 		srcVal := el.Metric.Get(src)
@@ -2529,7 +2629,8 @@ func funcVector(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNo
 }
 
 // label_join function operates only on series; does not look at timestamps or values.
-func (ev *evaluator) evalLabelJoin(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
+func (ev *evaluator) evalLabelJoin(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
+	args := expr.Args
 	var (
 		dst       = stringFromArg(args[1])
 		sep       = stringFromArg(args[2])
@@ -2550,6 +2651,14 @@ func (ev *evaluator) evalLabelJoin(ctx context.Context, args parser.Expressions)
 	matrix := val.(Matrix)
 	srcVals := make([]string, len(srcLabels))
 	lb := labels.NewBuilder(labels.EmptyLabels())
+	ev.mqeTransformMetadata(expr, func(ls labels.Labels) labels.Labels {
+		for i, src := range srcLabels {
+			srcVals[i] = ls.Get(src)
+		}
+		lb.Reset(ls)
+		lb.Set(dst, strings.Join(srcVals, sep))
+		return lb.Labels()
+	})
 
 	for i, el := range matrix {
 		for i, src := range srcLabels {
@@ -2568,6 +2677,30 @@ func (ev *evaluator) evalLabelJoin(ctx context.Context, args parser.Expressions)
 	}
 
 	return ev.mergeSeriesWithSameLabelset(matrix), ws
+}
+
+// Capture transformed headers before the function mutates its child's matrix.
+func (ev *evaluator) mqeTransformMetadata(expr *parser.Call, transform func(labels.Labels) labels.Labels) {
+	if ev.mqeMetadata == nil {
+		return
+	}
+	inner, known := ev.mqeExprMetadata(expr.Args[0])
+	if !known {
+		return
+	}
+	metadata := make([]labels.Labels, len(inner))
+	last := make(map[string]int, len(inner))
+	for i, ls := range inner {
+		metadata[i] = transform(ls)
+		last[string(metadata[i].Bytes(nil))] = i
+	}
+	unique := metadata[:0]
+	for i, ls := range metadata {
+		if last[string(ls.Bytes(nil))] == i {
+			unique = append(unique, ls)
+		}
+	}
+	ev.mqeMetadata.series[expr] = unique
 }
 
 // Common code for date related functions.

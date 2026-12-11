@@ -61,6 +61,15 @@ func encodeEngineFixture(data []engineFixtureSeries, request []byte, window rang
 			if p.Timestamp < window.start || p.Timestamp > window.end {
 				continue
 			}
+			if p.Histogram != nil {
+				point, err := p.Histogram.Marshal()
+				if err != nil {
+					panic(err)
+				}
+				payload[1] = 3
+				points = fixtureBytes(points, 5, point)
+				continue
+			}
 			point := protowire.AppendFixed64([]byte{9}, math.Float64bits(p.Value))
 			point = protowire.AppendVarint(append(point, 16), uint64(p.Timestamp))
 			points = fixtureBytes(points, 2, point)

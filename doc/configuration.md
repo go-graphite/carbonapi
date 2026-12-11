@@ -556,6 +556,12 @@ contiguous time slices on up to four workers. Each evaluation reads the original
 selector window once and combines the worker results in time order. Instant
 queries, unsupported expressions, and queries unsafe to partition run serially.
 
+Set `prometheus.engine: strict` to opt into Mimir 3.0.1 compatibility for
+aggregation arithmetic, histogram warnings, and intermediate series ordering.
+Strict mode uses the serial evaluator. Expressions outside the compatibility
+profile, such as histogram trim operators and extended range selectors, keep
+ordinary Prometheus evaluation. Parser feature gates still apply in all modes.
+
 The enabled Prometheus API accepts `holt_winters` and evaluates it with
 Prometheus's double exponential smoothing function. The execution parser keeps
 the upstream experimental gates for the canonical spelling and other functions.

@@ -6,3 +6,4 @@ prometheus-range-parallel.patch
 prometheus-select-grid.patch
 prometheus-select-windows.patch
 prometheus-mqe-parity.patch
+prometheus-strict-mqe.patch

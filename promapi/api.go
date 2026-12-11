@@ -47,15 +47,15 @@ type FrontendOptions struct {
 	Admission  AdmissionOptions  `mapstructure:"admission"`
 	Coalesce   CoalesceOptions   `mapstructure:"coalesce"`
 	ParseCache ParseCacheOptions `mapstructure:"parse_cache"`
-	// Engine selects serial Prometheus evaluation or opt-in range parallelism.
+	// Engine selects serial Prometheus, parallel ranges, or strict compatibility.
 	Engine string `mapstructure:"engine"`
 }
 
 func (o FrontendOptions) Validate() error {
 	switch o.Engine {
-	case "", "prometheus", "parallel":
+	case "", "prometheus", "parallel", "strict":
 	default:
-		return fmt.Errorf("prometheus.engine must be prometheus or parallel, got %q", o.Engine)
+		return fmt.Errorf("prometheus.engine must be prometheus, parallel, or strict, got %q", o.Engine)
 	}
 	if err := o.Admission.Validate(); err != nil {
 		return err
@@ -116,6 +116,7 @@ func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer
 	}
 	engine := promql.NewEngine(promql.EngineOpts{
 		RangeParallelism:         parallelism,
+		StrictCompatibility:      frontend.Engine == "strict",
 		Parser:                   p,
 		MaxSamples:               limits.MaxSamples,
 		Timeout:                  limits.Timeout,
