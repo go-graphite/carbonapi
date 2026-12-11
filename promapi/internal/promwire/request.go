@@ -32,6 +32,7 @@ type SelectRange struct {
 	Start, End int64
 	Step       int64
 	Width      int64
+	RateInfo   bool // Request the names needed for possible-non-counter annotations.
 }
 
 type AggregateOp uint8
@@ -82,6 +83,10 @@ func EncodeSelectRequest(r SelectRequest) []byte {
 		b = appendInt(b, 9, grid.Step)
 		b = appendInt(b, 10, grid.Width)
 		b = appendString(b, 11, grid.Function)
+		if grid.RateInfo {
+			// Match the backend's canonical signed encoding.
+			b = appendInt(b, 12, 0)
+		}
 		b = appendInt(b, 13, selectWindow)
 		b = appendInt(b, 14, grid.Start)
 		b = appendInt(b, 15, grid.End)
@@ -116,6 +121,9 @@ func EncodeSelectRequest(r SelectRequest) []byte {
 		if a.MQEOrder {
 			b = appendInt(b, 28, 1)
 		}
+	}
+	if r.Range.RateInfo {
+		b = appendInt(b, 29, 1)
 	}
 	return b
 }
