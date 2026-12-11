@@ -42,9 +42,7 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 	if req.Start > req.End {
 		return storage.EmptySeriesSet()
 	}
-	for _, m := range matchers {
-		req.Matchers = append(req.Matchers, promwire.Matcher{Name: m.Name, Value: m.Value, Type: m.Type.String()})
-	}
+	req.Matchers = wireMatchers(matchers)
 
 	positions := make(map[string]int)
 	var all []*series
@@ -59,14 +57,9 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 			if len(in.Samples) == 0 {
 				return nil
 			}
-			builder := labels.NewScratchBuilder(len(in.Labels))
-			for _, l := range in.Labels {
-				builder.Add(l.Name, l.Value)
-			}
-			builder.Sort()
-			ls := builder.Labels()
-			if _, duplicate := ls.HasDuplicateLabelNames(); duplicate {
-				return errors.New("select backend returned duplicate label names")
+			ls, err := selectLabels(in.Labels)
+			if err != nil {
+				return err
 			}
 			if b := q.splitBudget; b != nil {
 				if !b.use(len(in.Samples)) || in.Samples[0].Timestamp < req.Start || in.Samples[len(in.Samples)-1].Timestamp > req.End {
@@ -101,6 +94,27 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 	// Individual shards are ordered, but their concatenation need not be.
 	slices.SortFunc(all, func(a, b *series) int { return labels.Compare(a.labels, b.labels) })
 	return &seriesSet{series: all}
+}
+
+func wireMatchers(matchers []*labels.Matcher) []promwire.Matcher {
+	var out []promwire.Matcher
+	for _, m := range matchers {
+		out = append(out, promwire.Matcher{Name: m.Name, Value: m.Value, Type: m.Type.String()})
+	}
+	return out
+}
+
+func selectLabels(in []promwire.Label) (labels.Labels, error) {
+	builder := labels.NewScratchBuilder(len(in))
+	for _, l := range in {
+		builder.Add(l.Name, l.Value)
+	}
+	builder.Sort()
+	ls := builder.Labels()
+	if _, duplicate := ls.HasDuplicateLabelNames(); duplicate {
+		return labels.EmptyLabels(), errors.New("select backend returned duplicate label names")
+	}
+	return ls, nil
 }
 
 // Configured backend order resolves samples with the same labels and timestamp.

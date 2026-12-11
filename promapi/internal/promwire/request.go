@@ -5,11 +5,14 @@ const version = 1
 
 type Matcher struct{ Name, Value, Type string }
 
-// SelectRequest asks for raw float samples within inclusive millisecond bounds.
+// SelectRequest asks for samples or discovery data within inclusive millisecond bounds.
 type SelectRequest struct {
-	Tenant     string
-	Matchers   []Matcher
-	Start, End int64
+	Tenant             string
+	Matchers           []Matcher
+	Start, End         int64
+	LabelsOnly         bool
+	Label              string
+	FederatedDiscovery bool
 }
 
 func EncodeSelectRequest(r SelectRequest) []byte {
@@ -22,5 +25,16 @@ func EncodeSelectRequest(r SelectRequest) []byte {
 		b = appendBytes(b, 3, matcher)
 	}
 	b = appendInt(b, 4, r.Start)
-	return appendInt(b, 5, r.End)
+	b = appendInt(b, 5, r.End)
+	if r.LabelsOnly {
+		b = appendInt(b, 7, 1)
+		b = appendString(b, 11, "series")
+	}
+	if r.Label != "" {
+		b = appendString(b, 8, r.Label)
+	}
+	if r.FederatedDiscovery {
+		b = appendInt(b, 16, 1)
+	}
+	return b
 }

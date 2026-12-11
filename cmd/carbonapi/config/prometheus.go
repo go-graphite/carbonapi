@@ -7,14 +7,17 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/go-graphite/carbonapi/promapi"
 )
 
 // PrometheusConfig controls the optional Prometheus query endpoints.
 type PrometheusConfig struct {
-	Enabled                bool          `mapstructure:"enabled"`
-	Backends               []string      `mapstructure:"backends"`
-	AllowedTenants         []string      `mapstructure:"allowed_tenants"`
-	SplitQueriesByInterval time.Duration `mapstructure:"split_queries_by_interval"`
+	Enabled                bool                     `mapstructure:"enabled"`
+	Backends               []string                 `mapstructure:"backends"`
+	AllowedTenants         []string                 `mapstructure:"allowed_tenants"`
+	SplitQueriesByInterval time.Duration            `mapstructure:"split_queries_by_interval"`
+	Discovery              promapi.DiscoveryOptions `mapstructure:",squash"`
 }
 
 // IsZero omits the disabled Prometheus settings from serialized configuration.
@@ -28,6 +31,9 @@ func (c PrometheusConfig) Validate() error {
 	}
 	if c.SplitQueriesByInterval < 0 || c.SplitQueriesByInterval%time.Millisecond != 0 {
 		return errors.New("prometheus.split_queries_by_interval must be zero or a positive whole number of milliseconds")
+	}
+	if err := c.Discovery.Validate(); err != nil {
+		return err
 	}
 	if len(c.Backends) == 0 {
 		return errors.New("prometheus.backends must list at least one v2 or v3 upstream")
