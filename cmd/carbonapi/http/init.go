@@ -8,6 +8,7 @@ import (
 	"github.com/dgryski/httputil"
 	"github.com/go-graphite/carbonapi/cmd/carbonapi/config"
 	"github.com/go-graphite/carbonapi/util/ctx"
+	"github.com/gorilla/handlers"
 )
 
 func InitHandlers(headersToPass, headersToLog []string) *http.ServeMux {
@@ -52,4 +53,9 @@ func InitHandlers(headersToPass, headersToLog []string) *http.ServeMux {
 		}
 	}
 	return r
+}
+
+// WrapHandlers applies the listener's HTTP middleware in request order.
+func WrapHandlers(mux *http.ServeMux) http.Handler {
+	return handlers.ProxyHeaders(handlers.CORS()(handlers.CompressHandler(mux)))
 }
