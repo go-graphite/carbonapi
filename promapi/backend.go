@@ -96,7 +96,7 @@ func advertisedSelectCapabilities(header http.Header) selectCapabilities {
 
 // Learn capabilities from ordinary select responses. A rolling downgrade or a
 // mixed upstream can decline the enhanced request before any series is consumed.
-func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectRequest, alignedStart int64, visit func(promwire.Series, bool) error) error {
+func (b backend) applySelectCapabilities(legacy promwire.SelectRequest, alignedStart int64) (promwire.SelectRequest, selectCapabilities) {
 	req := legacy
 	var caps, required selectCapabilities
 	if b.capabilities != nil {
@@ -110,11 +110,16 @@ func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectReq
 		req.KeepSourceSeries = true
 		required |= selectSourceSeries
 	}
+	return req, required
+}
+
+func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectRequest, alignedStart int64, visit func(promwire.Series, bool) error) error {
+	req, required := b.applySelectCapabilities(legacy, alignedStart)
 	read := func(req promwire.SelectRequest, required selectCapabilities) error {
 		decode := selectDecoder(req, func(series promwire.Series) error {
 			return visit(series, required&selectSourceSeries != 0)
 		})
-		return b.readSelectWithCapabilities(ctx, selectPath, req, decode, true, required)
+		return b.readSelectWithCapabilities(ctx, selectPath, req, decode, true, required, nil)
 	}
 	if err := read(req, required); !errors.Is(err, errSelectCapabilityDeclined) {
 		return err
@@ -133,10 +138,10 @@ func (e *selectHTTPError) Error() string {
 }
 
 func (b backend) readSelect(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error) error {
-	return b.readSelectWithCapabilities(ctx, path, req, read, false, 0)
+	return b.readSelectWithCapabilities(ctx, path, req, read, false, 0, nil)
 }
 
-func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn bool, required selectCapabilities) error {
+func (b backend) readSelectWithCapabilities(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error, learn bool, required selectCapabilities, inspect func(http.Header) error) error {
 	body := promwire.EncodeSelectRequest(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url+"/prom/v1/"+path, bytes.NewReader(body))
 	if err != nil {
@@ -149,6 +154,9 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	}
 	if req.AcceptXOR {
 		r.Header.Set("X-Prom-Select-Chunks", "xor")
+	}
+	if req.Aggregate.Op != promwire.AggregateNone {
+		r.Header.Set(selectAggregateHeader, "2")
 	}
 	// Let the transport retry a stale reused connection before it receives a
 	// response. A nil header value marks the read as idempotent on this side.
@@ -186,6 +194,11 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	}
 	if learn && b.capabilities != nil {
 		b.capabilities.Store(uint32(advertised))
+	}
+	if inspect != nil {
+		if err := inspect(resp.Header); err != nil {
+			return err
+		}
 	}
 	return read(resp.Body)
 }

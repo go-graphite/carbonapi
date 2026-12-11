@@ -37,19 +37,20 @@ func (q queryable) Querier(mint, maxt int64) (storage.Querier, error) {
 type querier struct {
 	queryable
 	mint, maxt int64
+	demands    map[*parser.VectorSelector]*selectDemand
 }
 
 func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
-	return q.selectSeries(ctx, hints, matchers, nil)
+	return q.selectSeries(ctx, hints, matchers, nil, nil)
 }
 
 // SelectParsed is called by the strict evaluator with the original matcher
 // slice. Keep its order and repeated matchers when constructing the request.
 func (q *querier) SelectParsed(ctx context.Context, hints *storage.SelectHints, alignedStart int64, selector *parser.VectorSelector) storage.SeriesSet {
-	return q.selectSeries(ctx, hints, selector.LabelMatchers, &alignedStart)
+	return q.selectSeries(ctx, hints, selector.LabelMatchers, &alignedStart, q.demands[selector])
 }
 
-func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, alignedStart *int64) storage.SeriesSet {
+func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, alignedStart *int64, demand *selectDemand) storage.SeriesSet {
 	req := promwire.SelectRequest{Tenant: q.tenant, Start: q.mint, End: q.maxt,
 		KeepSourceSeries: q.remoteRead, AcceptXOR: q.readXOR && len(q.backends) == 1}
 	// PromQL supplies the inclusive selector window, already widened for
@@ -82,15 +83,16 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		decoder := selectLabelDecoder{builder: labels.NewScratchBuilder(16)}
 		decodeLabels = decoder.decode
 	}
+	var pushed, joinPeer bool
 	for _, b := range q.backends {
 		visit := func(in promwire.Series, sourceSeries bool) error {
 			// Charge the samples received, including duplicates across backends.
 			n := len(in.Samples) + in.ChunkSamples
-			if n > sampleLimit-count {
+			if !pushed && n > sampleLimit-count {
 				return promql.ErrTooManySamples("query execution")
 			}
 			count += n
-			if n == 0 && !q.remoteRead && !sourceSeries {
+			if n == 0 && !pushed && !q.remoteRead && !sourceSeries {
 				return nil
 			}
 			ls, err := decodeLabels(in.Labels)
@@ -129,9 +131,18 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			return nil
 		}
 		var err error
-		if alignedStart == nil {
+		offered, enhanced := demand.request(req)
+		switch {
+		case enhanced:
+			joinPeer, err = b.selectPlanned(ctx, offered, *alignedStart, sampleLimit, &pushed, visit)
+			if err != nil && ctx.Err() == nil {
+				// Enhanced reads have private state. Retry from the original
+				// bounds and matcher order before exposing any rows or error.
+				return q.selectSeries(ctx, hints, matchers, alignedStart, nil)
+			}
+		case alignedStart == nil:
 			err = b.selectSeries(ctx, req, func(in promwire.Series) error { return visit(in, false) })
-		} else {
+		default:
 			err = b.selectWithDemand(ctx, req, *alignedStart, visit)
 		}
 		if err != nil {
@@ -158,6 +169,12 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 	}
 	if q.readSamplesLeft != nil {
 		*q.readSamplesLeft -= count
+	}
+	if joinPeer {
+		demand.join.recordPeer(all)
+	}
+	if pushed {
+		return pushedAggregateSet{SeriesSet: &seriesSet{series: all}}
 	}
 	// Individual shards are ordered, but their concatenation need not be.
 	slices.SortFunc(all, func(a, b *series) int { return labels.Compare(a.labels, b.labels) })

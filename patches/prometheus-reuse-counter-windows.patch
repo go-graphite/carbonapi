@@ -1,0 +1,166 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2923,11 +2923,11 @@
+ 		}
+ 
+ 		// Evaluate any non-matrix arguments.
+-		evalVals := make([]Matrix, len(e.Args))
+-		for i, e := range e.Args {
++		scalarArgs := make([]Matrix, 0, len(e.Args)-1)
++		for i, arg := range e.Args {
+ 			if i != matrixArgIndex {
+-				val, ws := ev.eval(ctx, e)
+-				evalVals[i] = val.(Matrix)
++				val, ws := ev.eval(ctx, arg)
++				scalarArgs = append(scalarArgs, val.(Matrix))
+ 				warnings.Merge(ws)
+ 			}
+ 		}
+@@ -3006,6 +3006,7 @@
+ 			startTimestamps = &StartTimestamps{}
+ 		}
+ 
++		firstMax, lastMax := ev.startTimestamp-offset, ev.endTimestamp-offset
+ 		var floatWindow *floatRangeWindow
+ 		if ev.strictCompatibility && !ev.disableRangeFastPaths && startTimestamps == nil &&
+ 			!selVS.Anchored && !selVS.Smoothed && selVS.Timestamp == nil &&
+@@ -3023,11 +3024,18 @@
+ 		// However, if the input series (e.g., from a subquery) already has
+ 		// DropName set, we should respect that.
+ 		dropName := (e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time")
+-		vectorVals := make([]Vector, len(e.Args)-1)
+-		firstMax, lastMax := ev.startTimestamp-offset, ev.endTimestamp-offset
+-		// The cursor requires monotonically increasing window boundaries.
+-		orderedFloatWindows := floatWindow != nil && ev.memory == nil && ev.memoryPlan == nil &&
++		vectorVals := make([]Vector, len(scalarArgs))
++		// Reuse requires monotonically increasing window boundaries.
++		reuseFloatWindows := floatWindow != nil && ev.memory == nil && ev.memoryPlan == nil &&
+ 			firstMax <= lastMax && firstMax-selRange < firstMax
++		fixedWindow := selVS.Timestamp != nil
++		var lookbackBefore, lookbackAfter int64
++		if selVS.Anchored || selVS.Smoothed {
++			lookbackBefore = durationMilliseconds(ev.lookbackDelta)
++			if selVS.Smoothed {
++				lookbackAfter = lookbackBefore
++			}
++		}
+ 		// With ordinary advancing windows, retained samples were already
+ 		// counted and newly appended ones are past the previous right edge.
+ 		countAppends := ev.strictCompatibility && ev.memory == nil && ev.memoryPlan == nil && !ev.disableRangeFastPaths && selVS.Timestamp == nil &&
+@@ -3058,11 +3066,11 @@
+ 				startTimestamps.Reset()
+ 			}
+ 			if floatWindow != nil {
+-				floatWindow.lastReset = 0
++				*floatWindow = floatRangeWindow{nextAt: math.MinInt64}
+ 			}
+ 			chkIter = s.Iterator(chkIter)
+ 			var walkFloats bool
+-			if orderedFloatWindows {
++			if reuseFloatWindows {
+ 				if ordered, ok := s.(interface{ OrderedFloats() bool }); ok {
+ 					walkFloats = ordered.OrderedFloats()
+ 				}
+@@ -3102,41 +3110,38 @@
+ 				// Set the non-matrix arguments.
+ 				// They are scalar, so it is safe to use the step number
+ 				// when looking up the argument, as there will be no gaps.
+-				counter := 0
+-				for j := range e.Args {
+-					if j != matrixArgIndex {
+-						vectorVals[counter] = Vector{Sample{F: evalVals[j][0].Floats[step].F}}
+-						counter++
+-					}
++				for j, arg := range scalarArgs {
++					vectorVals[j] = Vector{Sample{F: arg[0].Floats[step].F}}
+ 				}
+ 				var maxt int64
+ 				var appended int
+ 				// Evaluate the matrix selector for this series
+ 				// for this step, but only if this is the 1st
+ 				// iteration or no @ modifier has been used.
+-				refetch := ts == ev.startTimestamp || selVS.Timestamp == nil
++				refetch := !fixedWindow || step == 0
+ 				if refetch {
+ 					maxt = ts - offset
+-					mint := maxt - selRange
+-					switch {
+-					case selVS.Anchored:
+-						mint -= durationMilliseconds(ev.lookbackDelta)
+-					case selVS.Smoothed:
+-						mint -= durationMilliseconds(ev.lookbackDelta)
+-						maxt += durationMilliseconds(ev.lookbackDelta)
++					mint := maxt - selRange - lookbackBefore
++					maxt += lookbackAfter
++					// The retained window is unchanged if neither boundary reaches
++					// a sample. Still evaluate the function and count the window at
++					// this step: extrapolation depends on the evaluation timestamp.
++					unchanged := reuseFloatWindows && (floatWindow.exhausted || maxt < floatWindow.nextAt) &&
++						len(floats) != 0 && mint < floats[0].T && len(histograms) == 0
++					if !unchanged {
++						if walkFloats {
++							floats, appended = ev.matrixIterFloatSlice(chkIter, &cursor, mint, maxt, floats, floatWindow)
++						} else {
++							floats, histograms, startTimestamps, appended = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
++						}
+ 					}
+-					if walkFloats {
+-						floats, appended = ev.matrixIterFloatSlice(chkIter, &cursor, mint, maxt, floats, floatWindow)
+-					} else {
+-						floats, histograms, startTimestamps, appended = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
+-					}
+ 				}
+ 				if len(floats)+len(histograms) == 0 {
+-					if walkFloats {
+-						if cursor == chunkenc.ValNone {
++					if reuseFloatWindows {
++						if floatWindow.exhausted {
+ 							break
+ 						}
+-						if next := chkIter.AtT(); next > maxt {
++						if next := floatWindow.nextAt; next > maxt {
+ 							// Round up to the first step that can include next.
+ 							// The loop increment accounts for one step.
+ 							skip := (uint64(next) - uint64(maxt) - 1) / uint64(ev.interval)
+@@ -3879,6 +3884,8 @@
+ // Index zero means there is no pair with a decrease inside the window.
+ type floatRangeWindow struct {
+ 	lastReset int
++	nextAt    int64 // iterator position after reading the window
++	exhausted bool
+ }
+ 
+ func (w *floatRangeWindow) observe(points []FPoint, f float64) {
+@@ -3913,9 +3920,11 @@
+ 		after = floats[len(floats)-1].T
+ 	}
+ 	previous := len(floats)
++	window.nextAt = math.MinInt64
+ 	for *cursor != chunkenc.ValNone {
+ 		t, f := it.At()
+ 		if t > maxt {
++			window.nextAt = t
+ 			break
+ 		}
+ 		if t > after && !value.IsStaleNaN(f) {
+@@ -3934,6 +3943,7 @@
+ 		if err := it.Err(); err != nil {
+ 			ev.error(err)
+ 		}
++		window.exhausted = true
+ 	}
+ 	appended := len(floats) - previous
+ 	ev.currentSamples += appended
+@@ -4051,6 +4061,12 @@
+ 
+ 	beforeAppend := ev.currentSamples
+ 	soughtValueType := it.Seek(maxt)
++	if floatWindow != nil {
++		floatWindow.exhausted = soughtValueType == chunkenc.ValNone
++		if !floatWindow.exhausted {
++			floatWindow.nextAt = it.AtT()
++		}
++	}
+ 	if soughtValueType == chunkenc.ValNone {
+ 		if it.Err() != nil {
+ 			ev.error(it.Err())

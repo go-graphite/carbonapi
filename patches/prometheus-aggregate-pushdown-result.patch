@@ -1,0 +1,45 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2782,6 +2782,18 @@
+ 
+ 	switch e := expr.(type) {
+ 	case *parser.AggregateExpr:
++		if vs, ok := e.Expr.(*parser.VectorSelector); ok {
++			if pushed, ok := vs.UnexpandedSeriesSet.(interface{ AggregatePushedDown() bool }); ok {
++				ws, err := checkAndExpandSeriesSet(ctx, vs)
++				if err != nil {
++					ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
++				}
++				if pushed.AggregatePushedDown() {
++					mat, warnings := ev.eval(ctx, vs)
++					return mat, ws.Merge(warnings)
++				}
++			}
++		}
+ 		// Grouping labels must be sorted (expected both by generateGroupingKey() and aggregation()).
+ 		sortedGrouping := e.Grouping
+ 		slices.Sort(sortedGrouping)
+@@ -6404,6 +6416,11 @@
+ 			return actual()
+ 		}
+ 		inner, known := ev.mqeExprMetadata(e.Expr)
++		if vs, ok := e.Expr.(*parser.VectorSelector); ok {
++			if pushed, ok := vs.UnexpandedSeriesSet.(interface{ AggregatePushedDown() bool }); ok && pushed.AggregatePushedDown() {
++				return inner, known
++			}
++		}
+ 		if !known {
+ 			return nil, false
+ 		}
+--- a/vendor/github.com/prometheus/prometheus/promql/parallel.go
++++ b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+@@ -122,6 +122,9 @@
+ 		parser.Inspect(expr, func(n parser.Node, _ []parser.Node) error {
+ 			if vs, ok := n.(*parser.VectorSelector); ok {
+ 				vs.Series = selectors[j].Series
++				// Preflight has expanded this set. Workers only read its
++				// aggregate marker, so they do not aggregate those groups again.
++				vs.UnexpandedSeriesSet = selectors[j].UnexpandedSeriesSet
+ 				j++
+ 			}
+ 			return nil

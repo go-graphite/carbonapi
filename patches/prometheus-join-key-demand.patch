@@ -1,0 +1,17 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -838,6 +838,14 @@
+ 	var memory *estimatedMemory
+ 	if query.strictCompatibility {
+ 		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
++	}
++	if query.strictCompatibility && memory == nil && !query.sampleStats.EnablePerStepStats &&
++		!ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval {
++		if planner, ok := querier.(interface {
++			PrepareSelectDemand(*parser.EvalStmt, int)
++		}); ok {
++			planner.PrepareSelectDemand(s, ng.maxSamplesPerQuery)
++		}
+ 	}
+ 	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil)
+ 	prepareSpanTimer.Finish()
