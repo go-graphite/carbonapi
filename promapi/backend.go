@@ -149,8 +149,8 @@ func (b backend) selectWithDemand(ctx context.Context, legacy promwire.SelectReq
 		return b.readSelectWithCapabilities(ctx, selectPath, req, decode, selectAllCapabilities&^declinedRange, required, nil)
 	}
 	if declinedRange != 0 {
-		// Use raw bounds and leave the failed range mode disabled even if
-		// the fallback response still advertises it.
+		// Use raw bounds and leave the range capability unchanged by
+		// this fallback response.
 		return read(legacy, 0)
 	}
 	req, required := b.applySelectCapabilities(legacy, alignedStart)

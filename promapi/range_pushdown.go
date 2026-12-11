@@ -159,11 +159,33 @@ func (s *rangeResultSeries) RangeGroupConstantGrid() (start, step int64, value f
 
 var errInvalidRangeResult = errors.New("invalid Select range result")
 
-func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest) (storage.SeriesSet, error) {
+// A nil set and nil error means the ordinary response was consumed by visit.
+func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, required selectCapabilities, visit func(promwire.Series) error) (*pushedRangeSet, error) {
 	set := &pushedRangeSet{grouped: req.Aggregate.Op != promwire.AggregateNone}
+	var declined bool
+	var advertised selectCapabilities
+	const ordinaryCapabilities = selectAlignedBounds | selectSourceSeries
 	inspect := func(header http.Header) error {
-		if header.Get(selectAggregateHeader) != selectRangeMode {
-			return errSelectCapabilityDeclined
+		switch header.Get(selectAggregateHeader) {
+		case "":
+			declined = true
+			advertised = advertisedSelectCapabilities(header)
+			// A backend still advertising this range mode promises an
+			// ordinary fetch on decline. It can omit the source-series
+			// echo even when it returns the requested source rows.
+			if advertised&rangeCapability(req.Aggregate.Op) != 0 {
+				advertised |= required & selectSourceSeries
+			}
+			// A decline can reuse the ordinary fetch only if the backend
+			// also honored the ordinary request's negotiated options.
+			if advertised&required != required {
+				b.learnSelectCapabilities(advertised, ordinaryCapabilities)
+				return errSelectCapabilityDeclined
+			}
+			return nil
+		case selectRangeMode:
+		default:
+			return errInvalidRangeResult
 		}
 		fields := strings.Fields(header.Get(selectAggregateCountsHeader))
 		if len(fields) == 2 {
@@ -180,6 +202,9 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest) (s
 	seen := make(map[string]struct{})
 	var it chunkenc.Iterator
 	read := func(body io.Reader) error {
+		if declined {
+			return selectDecoder(req, visit)(body)
+		}
 		return promwire.ReadRangeSelectResponse(body, func(row promwire.Series) error {
 			ls, err := decodeLabels.decode(row.Labels)
 			if err != nil {
@@ -208,6 +233,10 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest) (s
 	}
 	if err := b.readSelectWithCapabilities(ctx, selectPath, req, read, 0, 0, inspect); err != nil {
 		return nil, err
+	}
+	if declined {
+		b.learnSelectCapabilities(advertised, ordinaryCapabilities)
+		return nil, nil
 	}
 	if !set.grouped {
 		slices.SortFunc(set.rows, func(a, b storage.Series) int { return labels.Compare(a.Labels(), b.Labels()) })

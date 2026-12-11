@@ -70,27 +70,6 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		}
 	}
 	req.Matchers = wireMatchers(matchers)
-	var declinedRange selectCapabilities
-	if demand != nil && demand.rangeFunc != "" {
-		b := q.backends[0]
-		capability := rangeCapability(demand.aggregate.Op)
-		if b.selectCapabilities()&capability != 0 {
-			if offer, ok := demand.rangeRequest(req, hints); ok {
-				set, err := b.selectRange(ctx, offer)
-				if err == nil {
-					return set
-				}
-				b.capabilities.And(^uint32(capability))
-				if ctx.Err() != nil {
-					return storage.ErrSeriesSet(ctx.Err())
-				}
-				declinedRange = capability
-			}
-		}
-		// Range demand cannot be reused as an ordinary aggregate demand.
-		demand = nil
-	}
-
 	positions := make(map[string]int)
 	var all []*series
 	var count int
@@ -150,6 +129,37 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			}
 			return nil
 		}
+		var declinedRange selectCapabilities
+		if demand != nil && demand.rangeFunc != "" {
+			rangeDemand := demand
+			demand = nil
+			capability := rangeCapability(rangeDemand.aggregate.Op)
+			if b.selectCapabilities()&capability != 0 {
+				ordinary, required := b.applySelectCapabilities(req, *alignedStart)
+				if offer, ok := rangeDemand.rangeRequest(ordinary, hints); ok {
+					set, err := b.selectRange(ctx, offer, required, func(row promwire.Series) error {
+						return visit(row, required&selectSourceSeries != 0)
+					})
+					if err == nil {
+						if set != nil {
+							return set
+						}
+						break
+					}
+					if ctx.Err() != nil {
+						return storage.ErrSeriesSet(ctx.Err())
+					}
+					if !errors.Is(err, errSelectCapabilityDeclined) {
+						b.capabilities.And(^uint32(capability))
+					}
+					// Discard any ordinary rows decoded before a bad frame.
+					clear(positions)
+					all, count = nil, 0
+					declinedRange = capability
+				}
+			}
+		}
+
 		var err error
 		offered, enhanced := demand.request(req)
 		switch {
