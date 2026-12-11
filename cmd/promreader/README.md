@@ -65,7 +65,9 @@ For an S3 inventory, omit `prom-parts-path` and configure the public go-carbon
 to the manifest and referenced objects. The backend listener must be on
 loopback. An ephemeral port avoids reserving a fixed backend port.
 
-Sample Select can return rows directly to the query engine. Range pushdown,
-XOR chunks, label discovery and other requests that require wire handling use
-the loopback backend. On SIGTERM or interrupt, the frontend drains its HTTP
+Sample Select, range pushdown and XOR chunk reads can return rows directly to
+the query engine. The frontend receives the evaluated grid, contributor runs
+and source counts from the sealed listener before applying its query limits.
+Label discovery and other requests that require wire handling use the
+loopback backend. On SIGTERM or interrupt, the frontend drains its HTTP
 server before stopping the inventory.

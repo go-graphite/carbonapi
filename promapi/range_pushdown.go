@@ -172,6 +172,7 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 	set := &pushedRangeSet{grouped: req.Aggregate.Op != promwire.AggregateNone}
 	var declined bool
 	var info *signedRangeRateInfo
+	var rangeHeader http.Header
 	var advertised selectCapabilities
 	const ordinaryCapabilities = selectAlignedBounds | selectSourceSeries
 	inspect := func(header http.Header) error {
@@ -196,19 +197,7 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 		default:
 			return errInvalidRangeResult
 		}
-		counts, ok := parseSelectInputCounts(header.Get(selectAggregateCountsHeader))
-		if !ok {
-			return errInvalidRangeResult
-		}
-		if err := counts.check(seriesLimit, sampleLimit); err != nil {
-			return err
-		}
-		set.source = counts
-		if req.Range.RateInfo {
-			var err error
-			info, err = readSignedRangeRateInfo(header, req, counts.series, counts.samples)
-			return err
-		}
+		rangeHeader = header
 		return nil
 	}
 	decodeLabels := selectLabelDecoder{builder: labels.NewScratchBuilder(16)}
@@ -218,7 +207,35 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 		if declined {
 			return selectDecoder(req, visit)(body)
 		}
-		return promwire.ReadRangeSelectResponse(body, func(row promwire.Series) error {
+		var counts selectInputCounts
+		local, typed := body.(SelectRangeRows)
+		if typed {
+			metadata := local.SelectRangeMetadata()
+			series, samples := int(metadata.SourceSeries), int(metadata.SourceSamples)
+			if series < 0 || samples < series || int64(series) != metadata.SourceSeries || int64(samples) != metadata.SourceSamples {
+				return errInvalidRangeResult
+			}
+			counts = selectInputCounts{series: series, samples: samples, proven: true, changed: true}
+			set.rateInfoNames = metadata.RateInfoNames
+		} else {
+			var ok bool
+			counts, ok = parseSelectInputCounts(rangeHeader.Get(selectAggregateCountsHeader))
+			if !ok {
+				return errInvalidRangeResult
+			}
+		}
+		if err := counts.check(seriesLimit, sampleLimit); err != nil {
+			return err
+		}
+		set.source = counts
+		if !typed && req.Range.RateInfo {
+			var err error
+			info, err = readSignedRangeRateInfo(rangeHeader, req, counts.series, counts.samples)
+			if err != nil {
+				return err
+			}
+		}
+		readRow := func(row promwire.Series) error {
 			ls, err := decodeLabels.decode(row.Labels)
 			if err != nil {
 				return err
@@ -248,7 +265,17 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 			seen[key] = struct{}{}
 			set.rows = append(set.rows, s)
 			return nil
-		})
+		}
+		if typed {
+			if err := local.ReadSelectRows(readRow); err != nil {
+				return err
+			}
+			if !set.grouped && len(set.rows) != counts.series {
+				return errInvalidRangeResult
+			}
+			return nil
+		}
+		return promwire.ReadRangeSelectResponse(body, readRow)
 	}
 	if err := b.readSelectWithCapabilities(ctx, selectPath, req, read, 0, 0, inspect); err != nil {
 		return nil, err
