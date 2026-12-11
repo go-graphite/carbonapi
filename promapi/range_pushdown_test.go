@@ -3,6 +3,7 @@ package promapi
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -497,4 +498,70 @@ func TestStrictRangeCapabilitiesByBackend(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTypedRangeChargesRawInput(t *testing.T) {
+	const address = "http://127.0.0.1"
+	req := promwire.SelectRequest{
+		Tenant: "demo", Start: 1, End: 10,
+		Range:     promwire.SelectRange{Function: "last_over_time", Start: 10, End: 10, Width: 9},
+		Aggregate: promwire.SelectAggregate{Op: promwire.AggregateSum, Start: 10, End: 10},
+	}
+	for _, tc := range []struct {
+		name         string
+		seriesLimit  int
+		sampleLimit  int
+		wantLimitErr bool
+	}{
+		{"fits", 2, 8, false},
+		{"source series", 1, 8, true},
+		{"source samples", 2, 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &testTypedRangeBody{ReadCloser: http.NoBody}
+			client := &http.Client{Transport: typedRangeTestTransport{body}}
+			b := newBackend(address, client, 0)
+			set, err := b.selectRange(t.Context(), req, 0, nil, tc.seriesLimit, tc.sampleLimit, func(promwire.Series) error {
+				t.Fatal("typed range fell back to ordinary input")
+				return nil
+			})
+			if tc.wantLimitErr {
+				if !errors.Is(err, errSelectDemandLimit) || set != nil || body.read {
+					t.Fatalf("raw input limit did not reject before reading rows: %v, %v, read %t", set, err, body.read)
+				}
+			} else if err != nil || !body.read || set.source.series != 2 || set.source.samples != 8 || len(set.rows) != 1 {
+				t.Fatalf("typed range read %t: %v, %v", body.read, set, err)
+			}
+		})
+	}
+}
+
+type testTypedRangeBody struct {
+	io.ReadCloser
+	read bool
+}
+
+func (b *testTypedRangeBody) SelectRangeMetadata() SelectRangeMetadata {
+	return SelectRangeMetadata{SourceSeries: 2, SourceSamples: 8}
+}
+
+func (b *testTypedRangeBody) ReadSelectRows(visit func(SelectRow) error) error {
+	b.read = true
+	return visit(SelectRow{Samples: []SelectSample{{Timestamp: 10, Value: 12}}, RangeOrder: []uint32{2, 1}})
+}
+
+type typedRangeTestTransport struct {
+	body SelectRangeRows
+}
+
+func (t typedRangeTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":        []string{promwire.ContentType},
+			selectAggregateHeader: []string{selectRangeMode},
+		},
+		Body: t.body,
+	}, nil
 }

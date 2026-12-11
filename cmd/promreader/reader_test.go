@@ -19,6 +19,8 @@ import (
 
 	"github.com/go-graphite/carbonapi/promapi"
 	"github.com/go-graphite/go-carbon/prom"
+	"github.com/golang/snappy"
+	"github.com/prometheus/prometheus/prompb"
 )
 
 const sealedConfig = `
@@ -166,7 +168,7 @@ func TestSelectHTTPDifferential(t *testing.T) {
 			wire := &http.Transport{}
 			t.Cleanup(wire.CloseIdleConnections)
 			local := localSelectTransport{selectRows: app.Carbonserver.SelectInProcess, wire: wire}
-			var typed, offers int
+			var typed, offers, evaluated, chunkReads int
 			start := func(transport http.RoundTripper, frontend promapi.FrontendOptions) *promapi.API {
 				t.Helper()
 				p := cfg.Prometheus
@@ -184,6 +186,12 @@ func TestSelectHTTPDifferential(t *testing.T) {
 				if err == nil {
 					if _, ok := res.Body.(promapi.SelectRows); ok {
 						typed++
+						if r.Header.Get(prom.SelectChunksHeader) == "xor" {
+							chunkReads++
+						}
+					}
+					if _, ok := res.Body.(promapi.SelectRangeRows); ok {
+						evaluated++
 					}
 				}
 				return res, err
@@ -200,8 +208,10 @@ func TestSelectHTTPDifferential(t *testing.T) {
 			}{
 				{"instant", "/api/v1/query?query=gamma&time=0.004", fixtureTenant, "", "1.25", 200, routeTyped},
 				{"range", "/api/v1/query_range?query=gamma&start=0.004&end=0.005&step=0.001", fixtureTenant, "", "+Inf", 200, routeTyped},
-				{"empty join suppresses unused annotations", instant(emptyRatio, "0.005"), fixtureTenant, "", `"result":[]}}`, 200, routeOffer},
-				{"annotation from first equivalent expression", instant("increase(gamma[20ms]) /\n increase(gamma[20ms])", "0.005"), fixtureTenant, "", `\"gamma\" (1:10)`, 200, routeOffer},
+				{"ungrouped range join offer", instant("last_over_time(gamma[20ms]) / last_over_time(gamma[20ms])", "0.005"), fixtureTenant, "", "NaN", 200, routeEvaluated},
+				{"grouped range offer", instant("sum(last_over_time(gamma[20ms]))", "0.005"), fixtureTenant, "", "+Inf", 200, routeEvaluated},
+				{"empty join suppresses unused annotations", instant(emptyRatio, "0.005"), fixtureTenant, "", `"result":[]}}`, 200, routeEvaluated},
+				{"annotation from first equivalent expression", instant("increase(gamma[20ms]) /\n increase(gamma[20ms])", "0.005"), fixtureTenant, "", `\"gamma\" (1:10)`, 200, routeEvaluated},
 				{"grouped range mean", meanPath, fixtureTenant, "", `"0.25"`, 200, routeTyped},
 				{"grouped subquery order", instant(groupedSubquery, "0.004"), fixtureTenant, "", `"id":"b"},"value":[0.004,"1.25"]},{"metric":{"id":"a"`, 200, routeTyped},
 				{"stale and signed zero", "/api/v1/query?query=alpha%5B20ms%5D&time=0.011", fixtureTenant, "", "NaN", 200, routeTyped},
@@ -222,10 +232,12 @@ func TestSelectHTTPDifferential(t *testing.T) {
 						h.ServeHTTP(w, r)
 						return w
 					}
-					before, beforeOffers := typed, offers
+					before, beforeOffers, beforeEvaluated := typed, offers, evaluated
 					got, want := request(candidate), request(reference)
 					route := routeOther
-					if typed > before {
+					if evaluated > beforeEvaluated {
+						route = routeEvaluated
+					} else if typed > before {
 						route = routeTyped
 					} else if offers > beforeOffers {
 						route = routeOffer
@@ -237,19 +249,43 @@ func TestSelectHTTPDifferential(t *testing.T) {
 					}
 				})
 			}
+			t.Run("streamed XOR", func(t *testing.T) {
+				raw, err := (&prompb.ReadRequest{
+					Queries: []*prompb.Query{{StartTimestampMs: 1, EndTimestampMs: 11,
+						Matchers: []*prompb.LabelMatcher{{Name: "__name__", Value: "gamma"}}}},
+					AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{prompb.ReadRequest_STREAMED_XOR_CHUNKS},
+				}).Marshal()
+				if err != nil {
+					t.Fatal(err)
+				}
+				read := func(h http.Handler) *httptest.ResponseRecorder {
+					r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, cfg.Prefix+"/api/v1/read",
+						bytes.NewReader(snappy.Encode(nil, raw)))
+					r.Header.Set(promapi.TenantHeader, fixtureTenant)
+					r.Header.Set("Content-Encoding", "snappy")
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, r)
+					return w
+				}
+				before := chunkReads
+				got, want := read(candidate), read(reference)
+				if got.Code != 200 || got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) ||
+					got.Header().Get("Content-Type") != want.Header().Get("Content-Type") || chunkReads <= before {
+					t.Fatalf("typed remote read %d %x (%d chunk reads), wire %d %x", got.Code, got.Body, chunkReads-before, want.Code, want.Body)
+				}
+			})
 		})
 	}
 }
 
-// selectRoute is how the candidate reached the backend for one request.
-// Earlier cases teach the frontend the backend's range capability, so the
-// join cases offer range evaluation, which uses the wire decoder.
+// selectRoute records which response path the candidate exercised.
 type selectRoute int
 
 const (
 	routeOther selectRoute = iota
 	routeTyped
 	routeOffer
+	routeEvaluated
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

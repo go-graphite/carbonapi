@@ -276,7 +276,7 @@ func decodeSeries(b []byte, v uint64, pushedRange bool) (Series, error) {
 		if len(s.Samples) > 0 || deltas != nil || values != nil {
 			return s, errors.New("mixed select sample encodings")
 		}
-		s.ChunkSamples, err = xorSampleCount(s.XORChunks)
+		s.ChunkSamples, err = XORSampleCount(s.XORChunks)
 		return s, err
 	}
 	if deltas != nil || values != nil {

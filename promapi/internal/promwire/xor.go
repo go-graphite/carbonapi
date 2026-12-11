@@ -16,7 +16,8 @@ func XORChunk(data []byte) (chunk, rest []byte, err error) {
 	return data[size:end], data[end:], nil
 }
 
-func xorSampleCount(data []byte) (count int, err error) {
+// XORSampleCount counts samples in a length-prefixed XOR chunk stream.
+func XORSampleCount(data []byte) (count int, err error) {
 	for len(data) != 0 {
 		chunk, rest, err := XORChunk(data)
 		if err != nil {

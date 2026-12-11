@@ -18,10 +18,8 @@ type localSelectTransport struct {
 }
 
 func (t localSelectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Range results and XOR chunks use their existing wire decoders.
 	if req.Method != http.MethodPost || req.URL.Path != prom.SelectPath || req.GetBody == nil ||
-		req.Header.Get(prom.SelectAggregateHeader) == prom.SelectRangePushdownMode ||
-		req.Header.Get(prom.SelectChunksHeader) != "" || req.Header.Get("Accept-Encoding") != "" {
+		req.Header.Get("Accept-Encoding") != "" {
 		return t.wire.RoundTrip(req)
 	}
 	defer req.Body.Close()
@@ -48,16 +46,18 @@ func (t localSelectTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		retry.Body = body
 		return t.wire.RoundTrip(retry)
 	}
-	return &http.Response{
-		StatusCode: w.status, Header: w.header,
-		Body: &localRows{ReadCloser: http.NoBody, ctx: req.Context(), rows: result.Series},
-	}, nil
+	rows := &localRows{ReadCloser: http.NoBody, ctx: req.Context(), rows: result.Series}
+	var body io.ReadCloser = rows
+	if result.Range != nil {
+		body = &localRangeRows{localRows: rows, result: result.Range}
+	}
+	return &http.Response{StatusCode: w.status, Header: w.header, Body: body}, nil
 }
 
 func canReadLocalRows(r *http.Request, result *prom.SelectResponse) bool {
 	histograms := r.Header.Get(prom.SelectHistogramsHeader) == "1"
 	for _, row := range result.Series {
-		if row.Packed != nil || len(row.XORChunks) != 0 {
+		if row.Packed != nil {
 			return false
 		}
 		if !histograms {
@@ -95,6 +95,19 @@ func (w *selectResponseWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type localRangeRows struct {
+	*localRows
+	result *prom.RangeResult
+}
+
+func (r *localRangeRows) SelectRangeMetadata() promapi.SelectRangeMetadata {
+	return promapi.SelectRangeMetadata{
+		SourceSeries:  r.result.Series,
+		SourceSamples: r.result.Samples,
+		RateInfoNames: r.result.RateInfoNames,
+	}
+}
+
 type localRows struct {
 	io.ReadCloser
 	ctx  context.Context
@@ -109,7 +122,18 @@ func (r *localRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
 			return err
 		}
 		rows[i] = prom.SelectSeries{}
-		out := promapi.SelectRow{Labels: make([]promapi.SelectLabel, 0, row.Labels.Len())}
+		out := promapi.SelectRow{
+			Labels:     make([]promapi.SelectLabel, 0, row.Labels.Len()),
+			RangeOrder: row.RangeOrder,
+			XORChunks:  row.XORChunks,
+		}
+		if len(row.XORChunks) != 0 {
+			count, err := promapi.SelectChunkSamples(row.XORChunks)
+			if err != nil {
+				return err
+			}
+			out.ChunkSamples = count
+		}
 		row.Labels.Range(func(label labels.Label) {
 			out.Labels = append(out.Labels, promapi.SelectLabel{Name: label.Name, Value: label.Value})
 		})
