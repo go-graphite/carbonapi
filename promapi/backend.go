@@ -55,6 +55,9 @@ func selectBackends(urls []string, groups []types.BackendServer) ([]backend, err
 
 func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, visit func(promwire.Series) error) error {
 	return b.readSelect(ctx, selectPath, req, func(body io.Reader) error {
+		if req.AcceptXOR {
+			return promwire.ReadChunkSelectResponse(body, visit)
+		}
 		return promwire.ReadSelectResponse(body, visit)
 	})
 }
@@ -77,6 +80,12 @@ func (b backend) readSelect(ctx context.Context, path string, req promwire.Selec
 	}
 	r.Header.Set("Content-Type", promwire.ContentType)
 	r.Header.Set(TenantHeader, req.Tenant)
+	if req.KeepSourceSeries {
+		r.Header.Set("X-Prom-Select-Metadata", "chunks")
+	}
+	if req.AcceptXOR {
+		r.Header.Set("X-Prom-Select-Chunks", "xor")
+	}
 	// Let the transport retry a stale reused connection before it receives a
 	// response. A nil header value marks the read as idempotent on this side.
 	r.Header["Idempotency-Key"] = nil

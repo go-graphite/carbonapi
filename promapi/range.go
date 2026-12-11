@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/prometheus/prometheus/promql/parser"
@@ -63,7 +64,7 @@ func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) 
 	if !split {
 		result = query.Exec(ctx)
 	}
-	a.writeQueryResult(w, result, expression, limit, frontend, frontend && !split)
+	a.writeQueryResult(w, result, expression, limit, negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ",")), frontend, frontend && !split)
 }
 
 func rangeParams(form url.Values, frontend bool) (time.Time, time.Time, time.Duration, error) {

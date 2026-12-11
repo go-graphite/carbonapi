@@ -1,17 +1,25 @@
-// Package promwire encodes go-carbon's scalar and discovery select protocol.
+// Package promwire encodes go-carbon's sample and discovery select protocol.
 package promwire
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
+	"slices"
+
+	"github.com/prometheus/prometheus/prompb"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-const maxFrameSize = 256 << 20
+const (
+	maxFrameSize     = 256 << 20
+	histogramVersion = 3
+	xorVersion       = 5
+)
 
 var errFieldType = errors.New("invalid select wire type")
 
@@ -20,11 +28,14 @@ type Label struct{ Name, Value string }
 type Sample struct {
 	Timestamp int64
 	Value     float64
+	Histogram *prompb.Histogram
 }
 
 type Series struct {
-	Labels  []Label
-	Samples []Sample
+	Labels       []Label
+	Samples      []Sample
+	XORChunks    []byte
+	ChunkSamples int
 }
 
 func appendBytes(b []byte, n protowire.Number, p []byte) []byte {
@@ -75,17 +86,22 @@ func walk(b []byte, visit func(field) error) error {
 	return nil
 }
 
-// ReadSelectResponse reads a v1 response one series at a time.
+// ReadSelectResponse reads a scalar or native histogram response one series at a time.
 func ReadSelectResponse(src io.Reader, visit func(Series) error) error {
-	return readResponse(src, visit, nil)
+	return readResponse(src, visit, nil, false)
+}
+
+// ReadChunkSelectResponse also accepts negotiated XOR chunks.
+func ReadChunkSelectResponse(src io.Reader, visit func(Series) error) error {
+	return readResponse(src, visit, nil, true)
 }
 
 // ReadLabelResponse reads one value per frame from a label discovery response.
 func ReadLabelResponse(src io.Reader, visit func(string) error) error {
-	return readResponse(src, nil, visit)
+	return readResponse(src, nil, visit, false)
 }
 
-func readResponse(src io.Reader, series func(Series) error, value func(string) error) error {
+func readResponse(src io.Reader, series func(Series) error, value func(string) error, allowXOR bool) error {
 	in := bufio.NewReader(src)
 	tag, err := binary.ReadUvarint(in)
 	if err != nil {
@@ -98,7 +114,7 @@ func readResponse(src io.Reader, series func(Series) error, value func(string) e
 	if err != nil {
 		return err
 	}
-	if v != version {
+	if v != version && !(series != nil && v == histogramVersion) && !(allowXOR && v == xorVersion) {
 		return errors.New("unsupported select response version")
 	}
 	frameField := protowire.Number(2)
@@ -108,10 +124,29 @@ func readResponse(src io.Reader, series func(Series) error, value func(string) e
 	for {
 		tag, err := binary.ReadUvarint(in)
 		if err == io.EOF {
+			if v == xorVersion {
+				return io.ErrUnexpectedEOF
+			}
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if v == xorVersion && tag == uint64(protowire.EncodeTag(4, protowire.VarintType)) {
+			complete, err := binary.ReadUvarint(in)
+			if err != nil {
+				return err
+			}
+			if complete != 1 {
+				return errors.New("invalid select chunk completion")
+			}
+			if _, err := in.ReadByte(); err != io.EOF {
+				if err != nil {
+					return err
+				}
+				return errors.New("data after select chunk completion")
+			}
+			return nil
 		}
 		if tag != uint64(protowire.EncodeTag(frameField, protowire.BytesType)) {
 			return errFieldType
@@ -137,7 +172,7 @@ func readResponse(src io.Reader, series func(Series) error, value func(string) e
 			}
 			continue
 		}
-		s, err := decodeSeries(b)
+		s, err := decodeSeries(b, v)
 		if err != nil {
 			return err
 		}
@@ -147,9 +182,10 @@ func readResponse(src io.Reader, series func(Series) error, value func(string) e
 	}
 }
 
-func decodeSeries(b []byte) (Series, error) {
+func decodeSeries(b []byte, v uint64) (Series, error) {
 	var s Series
 	var deltas, values []byte
+	var histograms []Sample
 	err := walk(b, func(f field) error {
 		if f.kind != protowire.BytesType {
 			return errFieldType
@@ -180,19 +216,57 @@ func decodeSeries(b []byte) (Series, error) {
 				return errors.New("duplicate select value block")
 			}
 			values = f.bytes
+		case 5:
+			if v != histogramVersion {
+				return errors.New("select histogram requires version 3")
+			}
+			h := new(prompb.Histogram)
+			if err := h.Unmarshal(f.bytes); err != nil {
+				return err
+			}
+			if n := len(histograms); n > 0 && histograms[n-1].Timestamp >= h.Timestamp {
+				return errors.New("unordered select histogram timestamps")
+			}
+			histograms = append(histograms, Sample{Timestamp: h.Timestamp, Histogram: h})
+		case 6:
+			if v != xorVersion || len(f.bytes) == 0 || s.XORChunks != nil {
+				return errors.New("invalid select XOR chunk block")
+			}
+			s.XORChunks = f.bytes
 		default:
 			return errors.New("unsupported select series field")
 		}
 		return nil
 	})
-	if err != nil || (deltas == nil && values == nil) {
+	if err != nil {
 		return s, err
 	}
-	if len(s.Samples) > 0 || len(values)%8 != 0 {
-		return s, errors.New("invalid packed select samples")
+	if v == xorVersion {
+		if len(s.Samples) > 0 || deltas != nil || values != nil {
+			return s, errors.New("mixed select sample encodings")
+		}
+		s.ChunkSamples, err = xorSampleCount(s.XORChunks)
+		return s, err
 	}
-	s.Samples, err = unpackSamples(deltas, values)
-	return s, err
+	if deltas != nil || values != nil {
+		if len(s.Samples) > 0 || len(values)%8 != 0 {
+			return s, errors.New("invalid packed select samples")
+		}
+		s.Samples, err = unpackSamples(deltas, values)
+		if err != nil {
+			return s, err
+		}
+	}
+	if len(histograms) != 0 {
+		s.Samples = append(s.Samples, histograms...)
+		slices.SortFunc(s.Samples, func(a, b Sample) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
+		for i := 1; i < len(s.Samples); i++ {
+			if s.Samples[i-1].Timestamp == s.Samples[i].Timestamp {
+				return s, errors.New("duplicate select sample timestamp")
+			}
+		}
+	}
+	return s, nil
 }
 
 func decodeLabel(b []byte) (Label, error) {

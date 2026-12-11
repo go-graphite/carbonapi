@@ -55,7 +55,7 @@ func TestReadScalarSelectResponse(t *testing.T) {
 
 func TestRejectMalformedSelectResponse(t *testing.T) {
 	for _, wire := range []string{
-		"", "0803", "1200", "08011205", "0801128180808001", "080112041a0180", "08011206220400000000",
+		"", "0804", "1200", "08011205", "0801128180808001", "080112041a0180", "08011206220400000000",
 		"080112161a020200221000000000000000000000000000000000", // repeated packed timestamp
 	} {
 		b, err := hex.DecodeString(wire)

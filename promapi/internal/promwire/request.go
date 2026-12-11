@@ -13,6 +13,8 @@ type SelectRequest struct {
 	LabelsOnly         bool
 	Label              string
 	FederatedDiscovery bool
+	KeepSourceSeries   bool
+	AcceptXOR          bool
 }
 
 func EncodeSelectRequest(r SelectRequest) []byte {

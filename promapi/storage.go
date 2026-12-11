@@ -20,10 +20,13 @@ import (
 )
 
 type queryable struct {
-	tenant      string
-	backends    []backend
-	splitBudget *rangeSplitBudget
-	limits      QueryLimits
+	tenant          string
+	backends        []backend
+	splitBudget     *rangeSplitBudget
+	limits          QueryLimits
+	remoteRead      bool
+	readXOR         bool
+	readSamplesLeft *int
 }
 
 func (q queryable) Querier(mint, maxt int64) (storage.Querier, error) {
@@ -36,7 +39,8 @@ type querier struct {
 }
 
 func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
-	req := promwire.SelectRequest{Tenant: q.tenant, Start: q.mint, End: q.maxt}
+	req := promwire.SelectRequest{Tenant: q.tenant, Start: q.mint, End: q.maxt,
+		KeepSourceSeries: q.remoteRead, AcceptXOR: q.readXOR && len(q.backends) == 1}
 	// PromQL supplies the inclusive selector window, already widened for
 	// lookback or range and shifted by offsets. The part start is an
 	// evaluation boundary, never a lower limit on samples.
@@ -59,14 +63,18 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 	var all []*series
 	var count int
 	sampleLimit := q.limits.defaults().MaxSamples
+	if q.readSamplesLeft != nil {
+		sampleLimit = *q.readSamplesLeft
+	}
 	for _, b := range q.backends {
 		err := b.selectSeries(ctx, req, func(in promwire.Series) error {
 			// Charge the samples received, including duplicates across backends.
-			if len(in.Samples) > sampleLimit-count {
+			n := len(in.Samples) + in.ChunkSamples
+			if n > sampleLimit-count {
 				return promql.ErrTooManySamples("query execution")
 			}
-			count += len(in.Samples)
-			if len(in.Samples) == 0 {
+			count += n
+			if n == 0 && !q.remoteRead {
 				return nil
 			}
 			ls, err := selectLabels(in.Labels)
@@ -74,7 +82,12 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 				return err
 			}
 			if b := q.splitBudget; b != nil {
-				if !b.use(len(in.Samples)) || in.Samples[0].Timestamp < req.Start || in.Samples[len(in.Samples)-1].Timestamp > req.End {
+				for _, sample := range in.Samples {
+					if sample.Histogram != nil {
+						return errUnsafeRangeSplit
+					}
+				}
+				if !b.use(n) || in.Samples[0].Timestamp < req.Start || in.Samples[len(in.Samples)-1].Timestamp > req.End {
 					return errUnsafeRangeSplit
 				}
 				// Rate drops metadata labels. Disjoint parts must not hide
@@ -86,13 +99,16 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 			}
 			key := string(ls.Bytes(nil))
 			if i, ok := positions[key]; ok {
+				if len(all[i].xorChunks) != 0 || len(in.XORChunks) != 0 {
+					return errors.New("duplicate series in select chunk stream")
+				}
 				all[i].samples = mergeSamples(all[i].samples, in.Samples)
 			} else {
 				if limit := q.limits.MaxFetchedSeries; limit > 0 && len(all) >= limit {
 					return fetchedSeriesLimitError(limit)
 				}
 				positions[key] = len(all)
-				all = append(all, &series{labels: ls, samples: in.Samples})
+				all = append(all, &series{labels: ls, samples: in.Samples, xorChunks: in.XORChunks})
 			}
 			return nil
 		})
@@ -117,6 +133,9 @@ func (q *querier) Select(ctx context.Context, _ bool, hints *storage.SelectHints
 				return storage.ErrSeriesSet(promql.ErrStorage{Err: err})
 			}
 		}
+	}
+	if q.readSamplesLeft != nil {
+		*q.readSamplesLeft -= count
 	}
 	// Individual shards are ordered, but their concatenation need not be.
 	slices.SortFunc(all, func(a, b *series) int { return labels.Compare(a.labels, b.labels) })
@@ -191,14 +210,23 @@ func (*seriesSet) Err() error                        { return nil }
 func (*seriesSet) Warnings() annotations.Annotations { return nil }
 
 type series struct {
-	labels  labels.Labels
-	samples []promwire.Sample
+	labels    labels.Labels
+	samples   []promwire.Sample
+	xorChunks []byte
 }
 
 func (s *series) Labels() labels.Labels { return s.labels }
 
 func (s *series) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
-	samples := floatSamples(s.samples)
+	if len(s.xorChunks) != 0 {
+		it, ok := reuse.(*xorIterator)
+		if !ok {
+			it = &xorIterator{}
+		}
+		it.reset(s.xorChunks)
+		return it
+	}
+	samples := selectSamples(s.samples)
 	if it, ok := reuse.(interface{ Reset(storage.Samples) }); ok {
 		it.Reset(samples)
 		return reuse
@@ -206,21 +234,49 @@ func (s *series) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
 	return storage.NewListSeriesIterator(samples)
 }
 
-type floatSamples []promwire.Sample
+type selectSamples []promwire.Sample
 
-func (s floatSamples) Len() int                { return len(s) }
-func (s floatSamples) Get(i int) chunks.Sample { return (*floatSample)(&s[i]) }
+func (s selectSamples) Len() int                { return len(s) }
+func (s selectSamples) Get(i int) chunks.Sample { return (*selectSample)(&s[i]) }
 
-type floatSample promwire.Sample
+type selectSample promwire.Sample
 
-func (p *floatSample) T() int64                    { return p.Timestamp }
-func (*floatSample) ST() int64                     { return 0 }
-func (p *floatSample) F() float64                  { return p.Value }
-func (*floatSample) H() *histogram.Histogram       { return nil }
-func (*floatSample) FH() *histogram.FloatHistogram { return nil }
-func (*floatSample) Type() chunkenc.ValueType      { return chunkenc.ValFloat }
+func (p *selectSample) T() int64   { return p.Timestamp }
+func (*selectSample) ST() int64    { return 0 }
+func (p *selectSample) F() float64 { return p.Value }
+func (p *selectSample) H() *histogram.Histogram {
+	if p.Histogram == nil || p.Histogram.IsFloatHistogram() {
+		return nil
+	}
+	h := p.Histogram.ToIntHistogram()
+	h.PositiveBuckets = slices.Clone(h.PositiveBuckets)
+	h.NegativeBuckets = slices.Clone(h.NegativeBuckets)
+	return h
+}
 
-func (p *floatSample) Copy() chunks.Sample {
+func (p *selectSample) FH() *histogram.FloatHistogram {
+	if p.Histogram == nil {
+		return nil
+	}
+	h := p.Histogram.ToFloatHistogram()
+	if p.Histogram.IsFloatHistogram() {
+		h.PositiveBuckets = slices.Clone(h.PositiveBuckets)
+		h.NegativeBuckets = slices.Clone(h.NegativeBuckets)
+	}
+	return h
+}
+
+func (p *selectSample) Type() chunkenc.ValueType {
+	if p.Histogram == nil {
+		return chunkenc.ValFloat
+	}
+	if p.Histogram.IsFloatHistogram() {
+		return chunkenc.ValFloatHistogram
+	}
+	return chunkenc.ValHistogram
+}
+
+func (p *selectSample) Copy() chunks.Sample {
 	cloned := *p
 	return &cloned
 }

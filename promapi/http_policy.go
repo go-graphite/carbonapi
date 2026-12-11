@@ -13,6 +13,12 @@ import (
 func (a *API) RegisterQueries(mux *http.ServeMux, prefix string) {
 	direct := prefix + "/api/v1/"
 	frontend := prefix + "/prometheus/api/v1/"
+	mux.HandleFunc(direct+"read", func(w http.ResponseWriter, r *http.Request) { a.read(w, r, false) })
+	mux.HandleFunc(frontend+"read", func(w http.ResponseWriter, r *http.Request) { a.read(w, r, true) })
+	mux.HandleFunc(direct+"metadata", querierHTTP(a.metadata, querierPolicy{getOnly: true}))
+	mux.HandleFunc(frontend+"metadata", frontendHTTP(a.metadata, true))
+	mux.HandleFunc(direct+"query_exemplars", querierHTTP(a.queryExemplars, querierPolicy{}))
+	mux.HandleFunc(frontend+"query_exemplars", querierHTTP(a.queryExemplars, querierPolicy{frontend: true}))
 	mux.HandleFunc(direct+"query", querierHTTP(a.Query, querierPolicy{}))
 	mux.HandleFunc(direct+"query_range", querierHTTP(a.QueryRange, querierPolicy{}))
 	mux.HandleFunc(frontend+"query", frontendHTTP(func(w http.ResponseWriter, r *http.Request) {
@@ -214,18 +220,19 @@ func (w *encodingWriter) Write(p []byte) (int, error) {
 	return w.compressor.Write(p)
 }
 
-func (w *encodingWriter) finish() {
+func (w *encodingWriter) finish() error {
 	if w.compressor != nil {
 		if w.discovery {
 			_ = w.compressor.Flush()
 		}
-		_ = w.compressor.Close()
-		return
+		return w.compressor.Close()
 	}
 	if w.status != 0 {
 		w.ResponseWriter.WriteHeader(w.status)
 	}
 	if len(w.pending) > 0 {
-		_, _ = w.ResponseWriter.Write(w.pending)
+		_, err := w.ResponseWriter.Write(w.pending)
+		return err
 	}
+	return nil
 }

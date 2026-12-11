@@ -226,7 +226,7 @@ func TestQueryResponseSizeBoundary(t *testing.T) {
 		t.Fatalf("worker message size = %d, want %d", size, workerSize)
 	}
 	w := httptest.NewRecorder()
-	(&API{}).writeQueryResult(w, &promql.Result{Value: vector}, "demo_total", 0, true, true)
+	(&API{}).writeQueryResult(w, &promql.Result{Value: vector}, "demo_total", 0, queryJSON, true, true)
 	want := fmt.Sprintf(`{"status":"error","errorType":"too_large_entry","error":"response larger than the max message size (%d vs 104857600)"}`, workerSize)
 	if w.Code != 413 || w.Body.String() != want {
 		t.Fatalf("got %d %s, want 413 %s", w.Code, w.Body, want)

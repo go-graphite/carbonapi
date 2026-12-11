@@ -77,6 +77,19 @@ func (l QueryLimits) validateQuery(stmt *parser.EvalStmt, explicitLookback bool)
 	return nil
 }
 
+func (l QueryLimits) validateReadRange(start, end int64) error {
+	span := time.UnixMilli(end).Sub(time.UnixMilli(start))
+	if l.MaxTotalLength > 0 && span > l.MaxTotalLength {
+		return &queryLimitError{http.StatusBadRequest, fmt.Sprintf(
+			"the total query time range exceeds the limit (query length: %s, limit: %s) (err-mimir-max-total-query-length). To adjust the related per-tenant limit, configure -query-frontend.max-total-query-length, or contact your service administrator.",
+			span, l.MaxTotalLength)}
+	}
+	if l.MaxLength > 0 && span > l.MaxLength {
+		return exceededQueryLimit("max_query_length", "max-query-length", l.MaxLength)
+	}
+	return nil
+}
+
 func exceededQueryLimit(name, id string, limit any) error {
 	return &queryLimitError{http.StatusUnprocessableEntity, fmt.Sprintf(
 		"the query exceeded the %s limit (limit: %v) (err-mimir-%s)", name, limit, id)}
