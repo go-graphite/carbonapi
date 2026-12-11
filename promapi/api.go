@@ -36,6 +36,27 @@ type API struct {
 	splitInterval time.Duration
 	discovery     DiscoveryOptions
 	limits        QueryLimits
+	admission     *queryAdmission
+	coalescer     *queryCoalescer
+	parser        parser.Parser
+}
+
+// FrontendOptions controls optional scheduling and reuse across Prometheus
+// requests. The zero value leaves all three features disabled.
+type FrontendOptions struct {
+	Admission  AdmissionOptions  `mapstructure:"admission"`
+	Coalesce   CoalesceOptions   `mapstructure:"coalesce"`
+	ParseCache ParseCacheOptions `mapstructure:"parse_cache"`
+}
+
+func (o FrontendOptions) Validate() error {
+	if err := o.Admission.Validate(); err != nil {
+		return err
+	}
+	if err := o.Coalesce.Validate(); err != nil {
+		return err
+	}
+	return o.ParseCache.Validate()
 }
 
 // New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
@@ -55,6 +76,14 @@ func NewWithOptions(urls, tenants []string, groups []types.BackendServer, splitI
 
 // NewWithQueryLimits also applies operator-supplied query ceilings.
 func NewWithQueryLimits(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions, limits QueryLimits) (*API, error) {
+	return NewWithFrontendOptions(urls, tenants, groups, splitInterval, discovery, limits, FrontendOptions{})
+}
+
+// NewWithFrontendOptions configures the Prometheus frontend's scheduling and reuse budgets.
+func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions, limits QueryLimits, frontend FrontendOptions) (*API, error) {
+	if err := frontend.Validate(); err != nil {
+		return nil, err
+	}
 	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
@@ -73,8 +102,9 @@ func NewWithQueryLimits(urls, tenants []string, groups []types.BackendServer, sp
 	for _, tenant := range tenants {
 		allowed[tenant] = struct{}{}
 	}
+	p := newCachingParser(queryParser, frontend.ParseCache)
 	engine := promql.NewEngine(promql.EngineOpts{
-		Parser:                   queryParser,
+		Parser:                   p,
 		MaxSamples:               limits.MaxSamples,
 		Timeout:                  limits.Timeout,
 		LookbackDelta:            defaultLookback,
@@ -82,7 +112,10 @@ func NewWithQueryLimits(urls, tenants []string, groups []types.BackendServer, sp
 		EnableAtModifier:         true,
 		EnableNegativeOffset:     true,
 	})
-	return &API{engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery, limits: limits}, nil
+	return &API{
+		engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery, limits: limits,
+		admission: newQueryAdmission(frontend.Admission), coalescer: newQueryCoalescer(frontend.Coalesce), parser: p,
+	}, nil
 }
 
 // Query executes a GET or form POST to /api/v1/query.
@@ -91,10 +124,33 @@ func (a *API) Query(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) query(w http.ResponseWriter, r *http.Request, frontend bool) {
+	a.serveQuery(w, r, frontend, false)
+}
+
+func (a *API) serveQuery(w http.ResponseWriter, r *http.Request, frontend, ranged bool) {
 	tenant, ok := a.parseQueryForm(w, r)
 	if !ok {
 		return
 	}
+	query := a.queryInstant
+	if ranged {
+		query = a.evaluateRange
+	}
+	if a.coalescer != nil && r.Context().Err() == nil && a.limits.validateExpressionSize(r.Form.Get("query")) == nil {
+		if key, ok := queryCoalesceKey(r, tenant, frontend, ranged); ok {
+			err := a.coalescer.serve(w, r, key, func(w http.ResponseWriter, r *http.Request) {
+				query(w, r, tenant, frontend)
+			})
+			if err != nil {
+				writeQueryError(w, err)
+			}
+			return
+		}
+	}
+	query(w, r, tenant, frontend)
+}
+
+func (a *API) queryInstant(w http.ResponseWriter, r *http.Request, tenant string, frontend bool) {
 	limit, ok := queryResultLimit(w, r, frontend)
 	if !ok {
 		return
@@ -114,7 +170,7 @@ func (a *API) query(w http.ResponseWriter, r *http.Request, frontend bool) {
 		return
 	}
 	defer cancel()
-	expression, err := queryExpression(r.Form.Get("query"), frontend)
+	expression, err := a.queryExpression(r.Form.Get("query"), frontend)
 	if err != nil {
 		writeInvalidParam(w, "query", err)
 		return
@@ -130,6 +186,11 @@ func (a *API) query(w http.ResponseWriter, r *http.Request, frontend bool) {
 		a.writeEvaluationError(w, err, frontend)
 		return
 	}
+	release, ok := a.admit(w, ctx, tenant, true)
+	if !ok {
+		return
+	}
+	defer release()
 	result := query.Exec(ctx)
 	a.writeQueryResult(w, result, expression, limit, negotiateQueryFormat(strings.Join(r.Header.Values("Accept"), ",")), frontend, frontend)
 }

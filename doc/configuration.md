@@ -548,6 +548,50 @@ Zero uses the documented defaults. Frontend query responses negotiate gzip and
 include `Vary: Accept-Encoding`. Direct queries, discovery and query formatting
 use the native origin and encoding policy. Graphite uses its existing middleware.
 
+### Prometheus scheduling and reuse
+
+The optional settings below apply to the Prometheus API in a single CarbonAPI
+process. Start with explicit budgets sized for the expected workload.
+
+```yaml
+prometheus:
+  enabled: true
+  backends: ['http://127.0.0.1:8082']
+  allowed_tenants: ['demo']
+  query_timeout: 30s
+  max_query_expression_size_bytes: 65536
+  admission:
+    max_concurrent_queries: 16
+    max_concurrent_queries_per_tenant: 4
+    max_queued_queries: 64
+    max_queued_queries_per_tenant: 16
+  coalesce:
+    max_inflight: 16
+    max_response_bytes: 262144
+  parse_cache:
+    max_entries: 128
+    max_bytes: 1048576
+```
+
+- A positive active limit enables admission. Zero removes that active limit.
+  Queues contain waiting requests. A zero process queue limit rejects requests
+  that would wait, and a zero per-tenant queue limit uses the process queue
+  bound. Waiting tenants take turns in round-robin order. A full queue returns
+  HTTP 429. Requests whose query deadline expires in the queue return HTTP 503.
+  An admitted range query keeps its slot through all of its splits. Discovery
+  acquires a slot for each tenant it reads, including in federated requests.
+- Both coalescing limits must be positive to share in-flight instant and range
+  queries. Equivalent GET and form POST requests from the same tenant can share
+  an evaluation. Instant queries need an explicit evaluation time, and
+  `Cache-Control: no-store` bypasses sharing. Queries beyond the flight or
+  response buffer limit use ordinary evaluation. Each client negotiates its own
+  HTTP content encoding and can cancel independently.
+- Both parse-cache limits must be positive. The cache retains parsed
+  expressions up to the entry count and estimated bytes ceilings. Each
+  evaluation gets its own tree. The byte limit on the submitted expression
+  applies before parsing on both query mounts, including format and exemplar
+  expressions. Zero disables that input ceiling.
+
 ### Prometheus discovery and tenant stats
 
 With `prometheus.enabled: true`, these routes use the same configured prefix,

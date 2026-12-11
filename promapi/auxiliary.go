@@ -135,7 +135,12 @@ func (a *API) queryExemplars(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "bad_data", errors.New("end timestamp must not be before start timestamp"))
 		return
 	}
-	expr, err := queryParser.ParseExpr(r.FormValue("query"))
+	expression := r.FormValue("query")
+	if err := a.limits.validateExpressionSize(expression); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_data", err)
+		return
+	}
+	expr, err := a.parser.ParseExpr(expression)
 	if err != nil {
 		writeError(w, 400, "bad_data", err)
 		return
@@ -149,6 +154,11 @@ func (a *API) queryExemplars(w http.ResponseWriter, r *http.Request) {
 	for _, selector := range selectors {
 		req.Matchers = append(req.Matchers, wireMatchers(selector))
 	}
+	release, ok := a.admit(w, ctx, tenant, false)
+	if !ok {
+		return
+	}
+	defer release()
 	result, err := a.auxiliary(ctx, "exemplars", req)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "execution", err)
@@ -249,6 +259,11 @@ func (a *API) metadata(w http.ResponseWriter, r *http.Request) {
 			*param.value = int32(n)
 		}
 	}
+	release, ok := a.admit(w, ctx, tenant, false)
+	if !ok {
+		return
+	}
+	defer release()
 	result, err := a.auxiliary(ctx, "metadata", req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "", err)

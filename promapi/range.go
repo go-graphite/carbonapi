@@ -18,10 +18,10 @@ func (a *API) QueryRange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) {
-	tenant, ok := a.parseQueryForm(w, r)
-	if !ok {
-		return
-	}
+	a.serveQuery(w, r, frontend, true)
+}
+
+func (a *API) evaluateRange(w http.ResponseWriter, r *http.Request, tenant string, frontend bool) {
 	limit, ok := queryResultLimit(w, r, frontend)
 	if !ok {
 		return
@@ -41,7 +41,7 @@ func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) 
 	}
 	defer cancel()
 
-	expression, err := queryExpression(r.Form.Get("query"), frontend)
+	expression, err := a.queryExpression(r.Form.Get("query"), frontend)
 	if err != nil {
 		writeInvalidParam(w, "query", err)
 		return
@@ -49,7 +49,7 @@ func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) 
 	q := queryable{tenant: tenant, backends: a.backends, limits: a.limits}
 	query, err := a.engine.NewRangeQuery(ctx, q, opts, expression, start, end, step)
 	if err != nil {
-		writeInvalidParam(w, "query", rangeExpressionError(expression, err))
+		writeInvalidParam(w, "query", a.rangeExpressionError(expression, err))
 		return
 	}
 	defer query.Close()
@@ -59,6 +59,11 @@ func (a *API) queryRange(w http.ResponseWriter, r *http.Request, frontend bool) 
 		a.writeEvaluationError(w, err, frontend)
 		return
 	}
+	release, ok := a.admit(w, ctx, tenant, true)
+	if !ok {
+		return
+	}
+	defer release()
 	result := a.splitRange(ctx, q, opts, expression, stmt, frontend)
 	split := result != nil
 	if !split {
