@@ -2573,48 +2573,52 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 }
 
 // label_replace function operates only on series; does not look at timestamps or values.
-func (ev *evaluator) evalLabelReplace(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
-	args := expr.Args
-	var (
-		dst      = stringFromArg(args[1])
-		repl     = stringFromArg(args[2])
-		src      = stringFromArg(args[3])
-		regexStr = stringFromArg(args[4])
-	)
+type labelReplacement struct {
+	dst, src, replacement string
+	regex                 *regexp.Regexp
+}
 
+func parseLabelReplacement(expr *parser.Call) labelReplacement {
+	args := expr.Args
+	regexStr := stringFromArg(args[4])
 	regex, err := regexp.Compile("^(?s:" + regexStr + ")$")
 	if err != nil {
 		panic(fmt.Errorf("invalid regular expression in label_replace(): %s", regexStr))
 	}
+	dst := stringFromArg(args[1])
 	if !model.UTF8Validation.IsValidLabelName(dst) {
 		panic(fmt.Errorf("invalid destination label name in label_replace(): %s", dst))
 	}
+	return labelReplacement{dst: dst, src: stringFromArg(args[3]), replacement: stringFromArg(args[2]), regex: regex}
+}
 
-	val, ws := ev.eval(ctx, args[0])
+func (r labelReplacement) apply(lb *labels.Builder, ls labels.Labels) (labels.Labels, bool) {
+	src := ls.Get(r.src)
+	indexes := r.regex.FindStringSubmatchIndex(src)
+	if indexes == nil {
+		return ls, false
+	}
+	lb.Reset(ls)
+	lb.Set(r.dst, string(r.regex.ExpandString(nil, r.replacement, src, indexes)))
+	return lb.Labels(), true
+}
+
+func (ev *evaluator) evalLabelReplace(ctx context.Context, expr *parser.Call) (parser.Value, annotations.Annotations) {
+	replacement := parseLabelReplacement(expr)
+	val, ws := ev.eval(ctx, expr.Args[0])
 	matrix := val.(Matrix)
 	lb := labels.NewBuilder(labels.EmptyLabels())
 	ev.mqeTransformMetadata(expr, func(ls labels.Labels) labels.Labels {
-		srcVal := ls.Get(src)
-		if indexes := regex.FindStringSubmatchIndex(srcVal); indexes != nil {
-			lb.Reset(ls)
-			lb.Set(dst, string(regex.ExpandString(nil, repl, srcVal, indexes)))
-			return lb.Labels()
-		}
-		return ls
+		out, _ := replacement.apply(lb, ls)
+		return out
 	})
 
-	for i, el := range matrix {
-		srcVal := el.Metric.Get(src)
-		indexes := regex.FindStringSubmatchIndex(srcVal)
-		if indexes != nil { // Only replace when regexp matches.
-			res := regex.ExpandString([]byte{}, repl, srcVal, indexes)
-			lb.Reset(el.Metric)
-			lb.Set(dst, string(res))
-			matrix[i].Metric = lb.Labels()
-			if dst == model.MetricNameLabel {
+	for i := range matrix {
+		ls, replaced := replacement.apply(lb, matrix[i].Metric)
+		if replaced {
+			matrix[i].Metric = ls
+			if replacement.dst == model.MetricNameLabel {
 				matrix[i].DropName = false
-			} else {
-				matrix[i].DropName = el.DropName
 			}
 		}
 	}

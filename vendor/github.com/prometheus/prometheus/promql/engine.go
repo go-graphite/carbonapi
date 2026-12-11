@@ -835,17 +835,17 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 	}
 	defer querier.Close()
 
-	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility)
+	var memory *estimatedMemory
+	if query.strictCompatibility {
+		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
+	}
+	ng.populateSeries(ctxPrepare, querier, s, query.strictCompatibility, memory != nil && memory.plan != nil)
 	prepareSpanTimer.Finish()
 
 	// Modify the offset of vector and matrix selectors for the @ modifier
 	// w.r.t. the start time since only 1 evaluation will be done on them.
 	setOffsetForAtModifier(timeMilliseconds(s.Start), s.Expr)
 	evalSpanTimer, ctxInnerEval := query.stats.GetSpanTimer(ctx, stats.InnerEvalTime, ng.metrics.queryInnerEval, ng.metrics.queryInnerEvalHistogram)
-	var memory *estimatedMemory
-	if query.strictCompatibility {
-		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
-	}
 	// Instant evaluation. This is executed as a range evaluation with one step.
 	if s.Start.Equal(s.End) && s.Interval == 0 {
 		start := timeMilliseconds(s.Start)
@@ -1174,7 +1174,7 @@ func (ng *Engine) getLastSubqueryInterval(path []parser.Node) time.Duration {
 	return interval
 }
 
-func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility bool) {
+func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, strictCompatibility, meterSteps bool) {
 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
@@ -1196,9 +1196,14 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 				Func:  extractFuncFromPath(path),
 			}
 			if !n.Smoothed && !n.Anchored {
-				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path)
+				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path, meterSteps)
 				hints.LookbackDelta = durationMilliseconds(s.LookbackDelta)
 				hints.SelectWindows = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
+				// The range reader can retain a point beyond its current window.
+				// Keep points in gaps and at the tail available to the meter.
+				if meterSteps && evalRange != 0 && (hints.EvalStep > hints.Range || hints.EvalEnd < end) {
+					hints.SelectWindows = false
+				}
 				hints.SelectLatest = evalRange == 0 && hints.SelectWindows
 			}
 			hints.By, hints.Grouping = extractGroupsFromPath(path)
@@ -1282,11 +1287,19 @@ func (s *deferredSeriesSet) ExpandSeriesSet(ctx context.Context) ([]storage.Seri
 // them from the fetch bounds. Subqueries align independently to their own step;
 // @ fixes evaluation time and each original offset shifts that time once.
 // go-graphite extension: patches/prometheus-select-grid.patch.
-func (ng *Engine) selectorEvaluationGrid(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node) (int64, int64, int64) {
+func (ng *Engine) selectorEvaluationGrid(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node, meterSteps bool) (int64, int64, int64) {
 	start, end, step := timestamp.FromTime(s.Start), timestamp.FromTime(s.End), durationMilliseconds(s.Interval)
 	for _, node := range path {
 		subq, ok := node.(*parser.SubqueryExpr)
 		if !ok {
+			continue
+		}
+		if meterSteps {
+			g, _ := (memoryGrid{start, end, step}).subquery(subq, ng.noStepSubqueryIntervalFn)
+			start, end, step = g.start, g.end, g.interval
+			if end < start {
+				return start, end, step
+			}
 			continue
 		}
 		if step > 0 && end >= start {
@@ -1426,6 +1439,8 @@ type evaluator struct {
 	strictCompatibility      bool
 	mqeMetadata              *mqeMetadataState
 	memory                   *estimatedMemory
+	memoryPlan               *memoryPlan
+	meterSamples             map[*memoryPlanNode]map[string]memorySamples
 }
 
 type mqeMetadataState struct {
@@ -1472,12 +1487,35 @@ func (ev *evaluator) recover(expr parser.Expr, ws *annotations.Annotations, errp
 func (ev *evaluator) Eval(ctx context.Context, expr parser.Expr) (v parser.Value, ws annotations.Annotations, err error) {
 	defer ev.recover(expr, &ws, &err)
 
-	if m := ev.memory; m != nil && m.literalBinary != nil {
-		m.slice(ev.numSteps(), memoryFloatPoint)
+	if m := ev.memory; m != nil {
+		if m.literalBinary != nil {
+			m.slice(ev.numSteps(), memoryFloatPoint)
+		}
+		if m.plan != nil {
+			ev.memoryPlan = m.plan
+			ev.memoryPlan.root.setGrid(memoryGrid{ev.startTimestamp, ev.endTimestamp, ev.interval}, ev.noStepSubqueryIntervalFn)
+		}
 	}
 	v, ws = ev.eval(ctx, expr)
 	if m := ev.memory; m != nil && !m.modeled() && m.instant && expr.Type() == parser.ValueTypeVector {
 		m.slice(len(v.(Matrix)), memoryVectorSample)
+	}
+	if m := ev.memory; m != nil && ev.memoryPlan != nil {
+		// The query takes ownership only after accounting succeeds.
+		accounted := false
+		defer func() {
+			if !accounted {
+				for _, series := range v.(Matrix) {
+					putFPointSlice(series.Floats, ev.strictCompatibility)
+					putHPointSlice(series.Histograms)
+				}
+			}
+		}()
+		// The evaluator meters the matrices it materializes. Replay the
+		// streaming operator lifetimes against a fresh copy of the same cap.
+		meter := estimatedMemory{limit: m.limit, instant: m.instant, plan: ev.memoryPlan}
+		meter.consumePlan(ctx, ev)
+		accounted = true
 	}
 	if ev.enableDelayedNameRemoval {
 		v = ev.cleanupMetricLabels(v)
@@ -2341,8 +2379,9 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 	} else {
 		subqInterval = ev.noStepSubqueryIntervalFn(rangeMillis)
 	}
-	subqStart := subqInterval * ((ev.startTimestamp - offsetMillis - rangeMillis) / subqInterval)
-	if subqStart <= (ev.startTimestamp - offsetMillis - rangeMillis) {
+	subqLowerBound := ev.startTimestamp - offsetMillis - rangeMillis
+	subqStart := subqInterval * (subqLowerBound / subqInterval)
+	if subqStart <= subqLowerBound {
 		subqStart += subqInterval
 	}
 
@@ -2351,8 +2390,8 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 	// attribute each subquery iteration to a parent step and drop iterations
 	// that fall in gaps between parent windows. The arrays don't escape this
 	// call.
-	if ev.memory != nil && subqStart <= subqEnd {
-		ev.memory.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
+	if m := ev.memory; m != nil && subqStart <= subqEnd {
+		m.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
 	}
 	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
 	newEv := &evaluator{
@@ -2374,6 +2413,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 		inSubquery:               true,
 		mqeMetadata:              ev.mqeMetadata,
 		memory:                   ev.memory,
+		memoryPlan:               ev.memoryPlan,
 	}
 
 	if subqStart != ev.startTimestamp {
@@ -2384,6 +2424,20 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 	}
 
 	res, ws := newEv.eval(ctx, e.Expr)
+	if plan := ev.memoryPlan; plan != nil {
+		if node := plan.nodes[e]; node != nil && node.steps != 0 {
+			last := node.start + int64(node.steps-1)*subqInterval
+			if node.start < subqStart {
+				newEv.meterSubquerySteps(ctx, e.Expr, node.start, min(last, subqStart-subqInterval))
+			}
+			// Skip the steps the evaluator already visited, then account
+			// for any tail between its last step and the requested end.
+			evaluated := memoryGrid{subqStart, subqEnd, subqInterval}.steps()
+			if firstExtra := max(node.start, subqStart+int64(evaluated)*subqInterval); firstExtra <= last {
+				newEv.meterSubquerySteps(ctx, e.Expr, firstExtra, last)
+			}
+		}
+	}
 	ev.currentSamples = newEv.currentSamples
 	return res, childStats, ws
 }
@@ -2459,14 +2513,23 @@ func (ev *evaluator) evalSubquery(ctx context.Context, subq *parser.SubqueryExpr
 
 // eval evaluates the given expression as the given AST expression node requires.
 func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
-	m := ev.memory
-	if m == nil || m.modeled() {
+	m, plan := ev.memory, ev.memoryPlan
+	if m == nil && plan == nil {
 		return ev.evalExpression(ctx, expr)
 	}
-	base := m.used
+	var base uint64
+	charge := m != nil && !m.modeled()
+	if charge {
+		base = m.used
+	}
 	value, warnings := ev.evalExpression(ctx, expr)
 	if mat, ok := value.(Matrix); ok {
-		m.matrixResult(ev, expr, mat, base)
+		if charge {
+			m.matrixResult(ev, expr, mat, base)
+		}
+		if plan != nil {
+			plan.record(ev, expr, mat)
+		}
 	}
 	return value, warnings
 }

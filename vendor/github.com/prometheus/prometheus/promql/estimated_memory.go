@@ -83,6 +83,7 @@ func memoryLabelString(s string) uint64 {
 type estimatedMemory struct {
 	limit, used uint64
 	instant     bool
+	plan        *memoryPlan
 
 	// These root shapes can account in MQE's series order while the existing
 	// evaluator computes the values. Compound expressions use the lifetimes
@@ -112,7 +113,7 @@ func newEstimatedMemory(limit uint64, expr parser.Expr, instant bool) *estimated
 	if limit == 0 {
 		return nil
 	}
-	m := &estimatedMemory{limit: limit, instant: instant}
+	m := &estimatedMemory{limit: limit, instant: instant, plan: buildMemoryPlan(expr)}
 	switch e := unwrapMemoryExpr(expr).(type) {
 	case *parser.VectorSelector:
 		if !e.Smoothed {

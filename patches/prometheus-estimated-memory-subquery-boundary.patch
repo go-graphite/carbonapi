@@ -1,0 +1,160 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index ac8d931..aa6c3f4 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1427,6 +1427,7 @@ type evaluator struct {
+ 	mqeMetadata              *mqeMetadataState
+ 	memory                   *estimatedMemory
+ 	memoryExtraSubqueryStep  bool
++	boundarySamples          map[*memoryPlanNode]map[string]memorySamples
+ }
+ 
+ type mqeMetadataState struct {
+@@ -2378,6 +2379,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 				steps++
+ 			}
+ 			if node := m.plan.nodes[e]; node != nil {
++				node.hasBoundary = memoryExtraSubqueryStep
+ 				node.steps = steps
+ 			}
+ 		} else {
+@@ -2415,6 +2417,9 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 	}
+ 
+ 	res, ws := newEv.eval(ctx, e.Expr)
++	if memoryExtraSubqueryStep {
++		newEv.meterSubqueryStart(ctx, e.Expr, subqLowerBound)
++	}
+ 	ev.currentSamples = newEv.currentSamples
+ 	return res, childStats, ws
+ }
+diff --git a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+index 6537758..106f72f 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
++++ b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+@@ -12,6 +12,8 @@ import (
+ 	"github.com/prometheus/prometheus/schema"
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
++	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/stats"
+ )
+ 
+ // A capped compound query uses the evaluator's samples and replays the
+@@ -29,6 +31,7 @@ type memoryPlanNode struct {
+ 	start, interval int64
+ 	window          *parser.MatrixSelector
+ 	statsBytes      uint64
++	hasBoundary     bool
+ 	samples         map[string]memorySamples
+ 	shared          *memorySharedSource
+ 	consumer        int
+@@ -97,6 +100,22 @@ func (s memorySampleSet) filter(keep func(int) bool) memorySampleSet {
+ 	return out
+ }
+ 
++func (s memorySampleSet) withoutBoundary() memorySampleSet {
++	if s.count == 0 || s.first != 0 {
++		return s
++	}
++	if s.count == 1 {
++		return memorySampleSet{}
++	}
++	s.count--
++	s.first++
++	if len(s.indices) != 0 {
++		s.indices = s.indices[1:]
++		s.first = s.indices[0]
++	}
++	return s
++}
++
+ func (s memorySampleSet) mark(mask []bool) {
+ 	if len(s.indices) != 0 {
+ 		for _, step := range s.indices {
+@@ -235,6 +254,57 @@ func (p *memoryPlan) share(n *memoryPlanNode, seen map[string]*memoryPlanNode, g
+ 	}
+ }
+ 
++// Read the boundary once from already expanded selector inputs. It is
++// used solely for reservation lifetimes and is absent from the returned range.
++func (ev *evaluator) meterSubqueryStart(ctx context.Context, expr parser.Expr, start int64) {
++	ready := true
++	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
++		switch n := node.(type) {
++		case *parser.SubqueryExpr, *parser.Call:
++			ready = false
++		case *parser.VectorSelector:
++			ready = ready && n.Series != nil
++		}
++		return nil
++	})
++	if !ready {
++		return
++	}
++	probe := *ev
++	probe.startTimestamp, probe.endTimestamp = start, start
++	probe.currentSamples = 0
++	probe.samplesStats = stats.NewQuerySamples(false)
++	probe.mqeMetadata = nil
++	probe.memoryExtraSubqueryStep = false
++	probe.boundarySamples = make(map[*memoryPlanNode]map[string]memorySamples)
++	if !probe.observeBoundary(ctx, expr) {
++		return
++	}
++	for node, boundary := range probe.boundarySamples {
++		if node.samples == nil {
++			node.samples = make(map[string]memorySamples, len(boundary))
++		}
++		for key, extra := range boundary {
++			points := node.samples[key]
++			points.floats = points.floats.union(extra.floats)
++			points.histograms = points.histograms.union(extra.histograms)
++			node.samples[key] = points
++		}
++	}
++}
++
++func (ev *evaluator) observeBoundary(ctx context.Context, expr parser.Expr) (ok bool) {
++	var err error
++	var warnings annotations.Annotations
++	defer ev.recover(expr, &warnings, &err)
++	value, _ := ev.eval(ctx, expr)
++	for _, series := range value.(Matrix) {
++		putFPointSlice(series.Floats, ev.strictCompatibility)
++		putHPointSlice(series.Histograms)
++	}
++	return true
++}
++
+ func (p *memoryPlan) record(ev *evaluator, expr parser.Expr, mat Matrix) {
+ 	n := p.nodes[expr]
+ 	if n == nil || ev.endTimestamp < ev.startTimestamp {
+@@ -243,6 +313,17 @@ func (p *memoryPlan) record(ev *evaluator, expr parser.Expr, mat Matrix) {
+ 	if _, subquery := expr.(*parser.SubqueryExpr); subquery {
+ 		return
+ 	}
++	if ev.boundarySamples != nil {
++		boundary := make(map[string]memorySamples, len(mat))
++		for _, series := range mat {
++			boundary[memoryLabelKey(series.Metric)] = memorySamples{
++				floats:     memorySampleSet{count: len(series.Floats)},
++				histograms: memorySampleSet{count: len(series.Histograms)},
++			}
++		}
++		ev.boundarySamples[n] = boundary
++		return
++	}
+ 	n.steps, n.start, n.interval = ev.numSteps(), ev.startTimestamp, ev.interval
+ 	if ev.memoryExtraSubqueryStep {
+ 		n.steps++
+@@ -310,6 +391,9 @@ func (m *estimatedMemory) consumePlan(ctx context.Context, ev *evaluator) {
+ 		if root.expr.Type() == parser.ValueTypeMatrix {
+ 			// A matrix result copies each window, while the subquery still
+ 			// holds the child operator's current points.
++			if root.hasBoundary {
++				d.samples = memorySamples{floats: d.samples.floats.withoutBoundary(), histograms: d.samples.histograms.withoutBoundary()}
++			}
+ 			m.data(d.samples, sampleCount)
+ 		} else if m.instant && d.samples.count() != 0 && !resultAllocated {
+ 			m.slice(len(stream.metadata), memoryVectorSample)

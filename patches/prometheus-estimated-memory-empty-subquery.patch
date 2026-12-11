@@ -1,0 +1,65 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index aa6c3f4..997bd77 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2369,21 +2369,21 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
+ 	// that fall in gaps between parent windows. The arrays don't escape this
+ 	// call.
+ 	var memoryExtraSubqueryStep bool
+-	if m := ev.memory; m != nil && subqStart <= subqEnd {
+-		steps := int((subqEnd-subqStart)/subqInterval) + 1
++	if m := ev.memory; m != nil {
+ 		if m.plan != nil {
+-			// MQE initializes the child grid at the aligned lower boundary.
+-			// The evaluator excludes that boundary from the returned window.
++			// MQE evaluates an aligned lower bound even when it is the only
++			// child step. The returned window still excludes that point.
+ 			memoryExtraSubqueryStep = subqStart-subqInterval == subqLowerBound
++			meterStart := subqStart
+ 			if memoryExtraSubqueryStep {
+-				steps++
++				meterStart -= subqInterval
+ 			}
+-			if node := m.plan.nodes[e]; node != nil {
++			if node := m.plan.nodes[e]; node != nil && meterStart <= subqEnd {
+ 				node.hasBoundary = memoryExtraSubqueryStep
+-				node.steps = steps
++				node.steps = int((subqEnd-meterStart)/subqInterval) + 1
+ 			}
+-		} else {
+-			m.slice(steps, 8)
++		} else if subqStart <= subqEnd {
++			m.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
+ 		}
+ 	}
+ 	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
+diff --git a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+index 106f72f..0e0ccc1 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
++++ b/vendor/github.com/prometheus/prometheus/promql/estimated_memory_join.go
+@@ -257,13 +257,14 @@ func (p *memoryPlan) share(n *memoryPlanNode, seen map[string]*memoryPlanNode, g
+ // Read the boundary once from already expanded selector inputs. It is
+ // used solely for reservation lifetimes and is absent from the returned range.
+ func (ev *evaluator) meterSubqueryStart(ctx context.Context, expr parser.Expr, start int64) {
++	empty := ev.endTimestamp < ev.startTimestamp
+ 	ready := true
+ 	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+ 		switch n := node.(type) {
+ 		case *parser.SubqueryExpr, *parser.Call:
+ 			ready = false
+ 		case *parser.VectorSelector:
+-			ready = ready && n.Series != nil
++			ready = ready && (empty || n.Series != nil)
+ 		}
+ 		return nil
+ 	})
+@@ -281,6 +282,9 @@ func (ev *evaluator) meterSubqueryStart(ctx context.Context, expr parser.Expr, s
+ 		return
+ 	}
+ 	for node, boundary := range probe.boundarySamples {
++		if empty {
++			node.steps, node.start, node.interval = 1, start, ev.interval
++		}
+ 		if node.samples == nil {
+ 			node.samples = make(map[string]memorySamples, len(boundary))
+ 		}
