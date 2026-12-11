@@ -41,6 +41,7 @@ Table of Contents
     * [Example](#example-16)
   * [logger](#logger)
     * [Example](#example-17)
+  * [Prometheus query API](#prometheus-query-api)
 * [Carbonzipper configuration](#carbonzipper-configuration)
   * [concurency](#concurency)
     * [Example](#example-18)
@@ -500,6 +501,31 @@ logger:
       level: "error"
 ```
 
+
+## Prometheus query API
+
+`prometheus.enabled` adds the `/api/v1/query` and `/api/v1/query_range` routes
+under the configured HTTP prefix. Both accept GET and form POST. The tenant
+header `X-Scope-OrgID` must contain one entry from `prometheus.allowed_tenants`.
+The authenticating proxy should set that header. Each URL in
+`prometheus.backends` must also appear in a v2 or v3 upstream group and serve the
+`/prom/v1/select` protocol.
+
+```yaml
+prometheus:
+  enabled: true
+  backends: ['http://127.0.0.1:8082']
+  allowed_tenants: ['demo']
+  split_queries_by_interval: 24h
+```
+
+The query API is disabled by default. The split interval defaults to `0s`,
+which evaluates every range as one stock Prometheus query. A positive interval
+can partition a bare selector or a single-metric `rate()` across epoch-aligned
+boundaries. Each part uses the original step grid and reads the lookback or
+range window given by the engine. Queries with `@` modifiers, subqueries, or
+other expressions evaluate as a whole. Series limits apply after the parts have
+been combined.
 
 # Carbonzipper configuration
 There are two types of configurations supported:

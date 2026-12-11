@@ -8,7 +8,7 @@ import (
 	"github.com/go-graphite/carbonapi/zipper/types"
 )
 
-// RegisterPrometheus adds the instant-query endpoint to the shared HTTP mux.
+// RegisterPrometheus adds the query endpoints to the shared HTTP mux.
 func RegisterPrometheus(mux *http.ServeMux, prefix string, cfg config.PrometheusConfig, groups []types.BackendServer) error {
 	if !cfg.Enabled {
 		return nil
@@ -16,10 +16,11 @@ func RegisterPrometheus(mux *http.ServeMux, prefix string, cfg config.Prometheus
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	api, err := promapi.New(cfg.Backends, cfg.AllowedTenants, groups)
+	api, err := promapi.NewWithSplitInterval(cfg.Backends, cfg.AllowedTenants, groups, cfg.SplitQueriesByInterval)
 	if err != nil {
 		return err
 	}
 	mux.HandleFunc(prefix+"/api/v1/query", api.Query)
+	mux.HandleFunc(prefix+"/api/v1/query_range", api.QueryRange)
 	return nil
 }

@@ -92,7 +92,7 @@ func TestDisabledPrometheusPreservesClassicRoutes(t *testing.T) {
 		if got.Header().Get("Content-Encoding") != "gzip" || got.Header().Get("Access-Control-Allow-Origin") != "*" {
 			t.Errorf("%s missing classic gzip or CORS headers: %v", path, got.Header())
 		}
-		if path == "/api/v1/query?query=1" {
+		if path == "/api/v1/query?query=1" || path == "/api/v1/query_range" {
 			r, err := gzip.NewReader(got.Body)
 			if err != nil {
 				t.Fatal(err)
@@ -140,7 +140,11 @@ func TestEnabledPrometheusRouteRequiresTenant(t *testing.T) {
 		{http.MethodGet, "/metrics/api/v1/query?query=1&time=1", "demo", 200},
 		{http.MethodGet, "/metrics/api/v1/query?query=1&time=1", "other", 401},
 		{http.MethodPut, "/metrics/api/v1/query", "demo", 405},
-		{http.MethodGet, "/metrics/api/v1/query_range", "demo", 404},
+		{http.MethodGet, "/metrics/api/v1/query_range?query=1&start=0&end=2&step=1", "demo", 200},
+		{http.MethodGet, "/metrics/api/v1/query_range", "other", 401},
+		{http.MethodPut, "/metrics/api/v1/query_range", "demo", 405},
+		{http.MethodGet, "/metrics/api/v1/series", "demo", 404},
+		{http.MethodGet, "/api/v1/query_range", "demo", 404},
 		{http.MethodGet, "/api/v1/query", "demo", 404},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
