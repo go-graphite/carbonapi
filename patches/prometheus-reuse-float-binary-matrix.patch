@@ -1,0 +1,33 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -322,9 +322,20 @@
+ 	for _, i := range emitted {
+ 		byHash[slots[i].hash] = i
+ 	}
+-	out := make(Matrix, 0, len(byHash))
++	// The input is consumed. Reuse its series headers when the result is
++	// at least half as large, without retaining its unused points.
++	reuseLeft := len(byHash) > 0 && len(byHash) >= len(left)-len(byHash)
++	var out Matrix
++	if reuseLeft {
++		out = left[:0]
++	} else {
++		out = make(Matrix, 0, len(byHash))
++	}
+ 	for _, i := range byHash {
+ 		out = append(out, slots[i].Series)
++	}
++	if reuseLeft {
++		clear(left[len(out):])
+ 	}
+ 	return out
+ }
+@@ -349,7 +360,7 @@
+ 	}
+ 
+ 	slots := make([]rangeBinarySeries, len(left))
+-	byHash := make(map[uint64]int, max(1, len(left), len(right)))
++	byHash := make(map[uint64]int, len(left))
+ 	enh := &EvalNodeHelper{}
+ 	for i, series := range left {
+ 		slot := &slots[i]

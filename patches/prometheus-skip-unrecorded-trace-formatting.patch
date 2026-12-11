@@ -1,0 +1,46 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -258,7 +258,7 @@
+ 
+ // Exec implements the Query interface.
+ func (q *query) Exec(ctx context.Context) *Result {
+-	if span := trace.SpanFromContext(ctx); span != nil {
++	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+ 		span.SetAttributes(attribute.String(queryTag, q.stmt.String()))
+ 	}
+ 
+@@ -1382,7 +1382,9 @@
+ 			return nil, nil
+ 		}
+ 		span := trace.SpanFromContext(ctx)
+-		span.AddEvent("expand start", trace.WithAttributes(attribute.String("selector", e.String())))
++		if span.IsRecording() {
++			span.AddEvent("expand start", trace.WithAttributes(attribute.String("selector", e.String())))
++		}
+ 		series, ws, err := expandSeriesSet(ctx, e.UnexpandedSeriesSet)
+ 		if e.SkipHistogramBuckets {
+ 			for i := range series {
+@@ -1390,7 +1392,9 @@
+ 			}
+ 		}
+ 		e.Series = series
+-		span.AddEvent("expand end", trace.WithAttributes(attribute.Int("num_series", len(series))))
++		if span.IsRecording() {
++			span.AddEvent("expand end", trace.WithAttributes(attribute.Int("num_series", len(series))))
++		}
+ 		return ws, err
+ 	}
+ 	return nil, nil
+@@ -2776,8 +2780,10 @@
+ 	// Create a new span to help investigate inner evaluation performances.
+ 	ctx, span := otel.Tracer("").Start(ctx, stats.InnerEvalTime.SpanOperation()+" eval "+reflect.TypeOf(expr).String())
+ 	defer span.End()
+-	if ss, ok := expr.(interface{ ShortString() string }); ok {
+-		span.SetAttributes(attribute.String("operation", ss.ShortString()))
++	if span.IsRecording() {
++		if ss, ok := expr.(interface{ ShortString() string }); ok {
++			span.SetAttributes(attribute.String("operation", ss.ShortString()))
++		}
+ 	}
+ 
+ 	switch e := expr.(type) {

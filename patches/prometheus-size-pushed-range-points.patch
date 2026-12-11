@@ -1,0 +1,46 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
+@@ -59,6 +59,7 @@
+ 	fn := expr.(*parser.Call).Func.Name
+ 	dropName := fn != "first_over_time" && fn != "last_over_time"
+ 	offset := durationMilliseconds(vs.Offset)
++	steps := ev.numSteps()
+ 	mat := make(Matrix, 0, len(vs.Series))
+ 	var lastInputs map[string]uint32
+ 	if grouped {
+@@ -74,8 +75,13 @@
+ 			metric = metric.DropReserved(schema.IsMetadataLabel)
+ 		}
+ 		var order []uint32
++		capacity := min(steps, 16)
+ 		if grouped {
+-			order = s.(interface{ RangeGroupOrder() []uint32 }).RangeGroupOrder()
++			var count int
++			order, count = s.(interface{ RangeGroupOrder() ([]uint32, int) }).RangeGroupOrder()
++			// The Select decoder already counted the evaluated points. A
++			// shard can keep at most its own number of grid steps.
++			capacity = min(steps, count)
+ 		}
+ 		var points []FPoint
+ 		var rank, last uint32
+@@ -103,7 +109,10 @@
+ 				break
+ 			}
+ 			if points == nil {
+-				points = ev.getFPointSlice(min(ev.numSteps(), 16))
++				if vs.Timestamp != nil {
++					capacity = steps
++				}
++				points = ev.getFPointSliceExact(capacity)
+ 			}
+ 			points = append(points, FPoint{T: ts, F: f})
+ 			if grouped {
+@@ -111,7 +120,7 @@
+ 			}
+ 			if vs.Timestamp != nil {
+ 				// The range function sees the same window at every step.
+-				for step := 1; step < ev.numSteps(); step++ {
++				for step := 1; step < steps; step++ {
+ 					points = append(points, FPoint{T: ts + int64(step)*ev.interval, F: f})
+ 				}
+ 				break

@@ -16,6 +16,7 @@ package promql
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -221,6 +222,19 @@ func (ev *evaluator) rangeEvalFloatBinaryPairs(ctx context.Context, expr *parser
 	counts := rangeBinarySampleCounts{start: ev.startTimestamp, interval: ev.interval, steps: numSteps}
 	op, pos := expr.Op, expr.PositionRange()
 	scalarComparisonSwapped := expr.VectorMatching == nil && swap && op.IsComparisonOperator()
+	var divisor float64
+	divideByConstant := expr.VectorMatching == nil && !swap && op == parser.DIV
+	if divideByConstant {
+		scalar := right[0].Floats
+		divisor = scalar[0].F
+		bits := math.Float64bits(divisor)
+		for _, point := range scalar[1:] {
+			if math.Float64bits(point.F) != bits {
+				divideByConstant = false
+				break
+			}
+		}
+	}
 	emitted := make([]int, 0, len(left))
 	for i, series := range left {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
@@ -235,42 +249,56 @@ func (ev *evaluator) rangeEvalFloatBinaryPairs(ctx context.Context, expr *parser
 		}
 		other := right[slot.rightOrdinal].Floats
 		result := points[:0]
-		j := 0
-		for k, p := range points {
-			if k%256 == 0 {
-				if err := contextDone(ctx, "expression evaluation"); err != nil {
-					ev.error(err)
+		if divideByConstant {
+			// Division by a fixed scalar keeps all points on the input
+			// grid. Retain the usual sample accounting and ordering.
+			for i := range points {
+				if i%256 == 0 {
+					if err := contextDone(ctx, "expression evaluation"); err != nil {
+						ev.error(err)
+					}
 				}
+				points[i].F /= divisor
 			}
-			switch {
-			case len(other) == numSteps && len(points) == numSteps:
-				j = k
-			case len(other) == numSteps:
-				j = int((p.T - ev.startTimestamp) / ev.interval)
-			default:
-				for j < len(other) && other[j].T < p.T {
-					j++
+			result = points
+		} else {
+			j := 0
+			for k, p := range points {
+				if k%256 == 0 {
+					if err := contextDone(ctx, "expression evaluation"); err != nil {
+						ev.error(err)
+					}
 				}
-				if j < len(other) && other[j].T != p.T {
+				switch {
+				case len(other) == numSteps && len(points) == numSteps:
+					j = k
+				case len(other) == numSteps:
+					j = int((p.T - ev.startTimestamp) / ev.interval)
+				default:
+					for j < len(other) && other[j].T < p.T {
+						j++
+					}
+					if j < len(other) && other[j].T != p.T {
+						continue
+					}
+				}
+				if j == len(other) {
+					break
+				}
+				lf, rf := p.F, other[j].F
+				if swap {
+					lf, rf = rf, lf
+				}
+				f, _, keep, _, _ := vectorElemBinop(op, lf, rf, nil, nil, pos, ev.strictCompatibility)
+				if expr.ReturnBool {
+					f = btos(keep)
+				} else if !keep {
 					continue
+				} else if scalarComparisonSwapped {
+					f = rf
 				}
+				result = append(result, FPoint{T: p.T, F: f})
 			}
-			if j == len(other) {
-				break
-			}
-			lf, rf := p.F, other[j].F
-			if swap {
-				lf, rf = rf, lf
-			}
-			f, _, keep, _, _ := vectorElemBinop(op, lf, rf, nil, nil, pos, ev.strictCompatibility)
-			if expr.ReturnBool {
-				f = btos(keep)
-			} else if !keep {
-				continue
-			} else if scalarComparisonSwapped {
-				f = rf
-			}
-			result = append(result, FPoint{T: p.T, F: f})
 		}
 		if len(result) == 0 {
 			putFPointSlice(points, ev.strictCompatibility)
@@ -294,9 +322,20 @@ func (ev *evaluator) rangeEvalFloatBinaryPairs(ctx context.Context, expr *parser
 	for _, i := range emitted {
 		byHash[slots[i].hash] = i
 	}
-	out := make(Matrix, 0, len(byHash))
+	// The input is consumed. Reuse its series headers when the result is
+	// at least half as large, without retaining its unused points.
+	reuseLeft := len(byHash) > 0 && len(byHash) >= len(left)-len(byHash)
+	var out Matrix
+	if reuseLeft {
+		out = left[:0]
+	} else {
+		out = make(Matrix, 0, len(byHash))
+	}
 	for _, i := range byHash {
 		out = append(out, slots[i].Series)
+	}
+	if reuseLeft {
+		clear(left[len(out):])
 	}
 	return out
 }
@@ -321,7 +360,7 @@ func (ev *evaluator) planFloatBinary(expr *parser.BinaryExpr, left, right Matrix
 	}
 
 	slots := make([]rangeBinarySeries, len(left))
-	byHash := make(map[uint64]int, max(1, len(left), len(right)))
+	byHash := make(map[uint64]int, len(left))
 	enh := &EvalNodeHelper{}
 	for i, series := range left {
 		slot := &slots[i]

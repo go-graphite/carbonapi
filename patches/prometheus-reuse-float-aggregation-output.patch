@@ -1,0 +1,63 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2081,7 +2081,7 @@
+ 			}
+ 		}
+ 	}
+-	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
++	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, origMatrix, result, seriesToResult) {
+ 		dst := 0
+ 		for _, series := range result {
+ 			if len(series.Floats) > 0 {
+--- a/vendor/github.com/prometheus/prometheus/promql/parallel.go
++++ b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+@@ -220,7 +220,7 @@
+ // rangeAggregationFloat visits each group's series in their original order,
+ // accumulating all its timestamps while the points are hot. The summation order
+ // and compensation at every timestamp match aggregation; no partial sums merge.
+-func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemType, input, output Matrix, seriesToResult []int) bool {
++func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemType, input, owned, output Matrix, seriesToResult []int) bool {
+ 	switch op {
+ 	case parser.SUM, parser.MIN, parser.MAX, parser.COUNT, parser.GROUP:
+ 	default:
+@@ -232,6 +232,7 @@
+ 		}
+ 	}
+ 	steps := ev.numSteps()
++	reuseOutput := ev.memory == nil && !ev.disableRangeFastPaths
+ 	// Link each group's members in input order without allocating a slice
+ 	// per group. Zero terminates a list. A member is encoded as its index + 1.
+ 	groups := make([]int, len(output))
+@@ -252,6 +253,7 @@
+ 		if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 			ev.error(err)
+ 		}
++		owner := head - 1
+ 		generation := g + 1
+ 		occupied = occupied[:0]
+ 		full := head != 0 && len(input[head-1].Floats) == steps
+@@ -272,6 +274,9 @@
+ 				if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 					ev.error(err)
+ 				}
++			}
++			if reuseOutput && cap(owned[member-1].Floats) > cap(owned[owner].Floats) {
++				owner = member - 1
+ 			}
+ 			s := &input[member-1]
+ 			points := s.Floats
+@@ -324,7 +329,13 @@
+ 			continue
+ 		}
+ 		if s.Floats == nil {
+-			s.Floats = ev.getFPointSliceExact(count)
++			// This group's inputs have all been read. Transfer a suitably
++			// sized buffer to the result and release it with that result.
++			if reuseOutput && cap(owned[owner].Floats) >= count {
++				s.Floats, owned[owner].Floats = owned[owner].Floats[:0], nil
++			} else {
++				s.Floats = ev.getFPointSliceExact(count)
++			}
+ 		}
+ 		for i := range count {
+ 			index := i

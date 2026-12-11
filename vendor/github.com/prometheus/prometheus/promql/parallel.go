@@ -89,6 +89,12 @@ func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt
 				return nil, warnings, false
 			}
 		}
+		if plan, ok := vs.UnexpandedSeriesSet.(rangePushdownPlan); ok {
+			if planned, _, pushed, rawCount := plan.RangePushdown(); planned && pushed {
+				count += rawCount
+				continue
+			}
+		}
 		count += len(vs.Series)
 	}
 	startTime, endTime, interval := timeMilliseconds(s.Start), timeMilliseconds(s.End), durationMilliseconds(s.Interval)
@@ -225,7 +231,15 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 			return false
 		}
 	}
+	// This path consumes whole series. Unlike the step evaluator it
+	// never advances input slice headers, so no restore copy is needed.
+	defer func() {
+		for _, series := range input {
+			putFPointSlice(series.Floats, ev.strictCompatibility)
+		}
+	}()
 	steps := ev.numSteps()
+	reuseOutput := ev.memory == nil && ev.memoryPlan == nil && !ev.disableRangeFastPaths
 	// Link each group's members in input order without allocating a slice
 	// per group. Zero terminates a list. A member is encoded as its index + 1.
 	groups := make([]int, len(output))
@@ -246,6 +260,7 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
 		}
+		owner := head - 1
 		generation := g + 1
 		occupied = occupied[:0]
 		full := head != 0 && len(input[head-1].Floats) == steps
@@ -266,6 +281,9 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 				if err := contextDone(ctx, "expression evaluation"); err != nil {
 					ev.error(err)
 				}
+			}
+			if reuseOutput && cap(input[member-1].Floats) > cap(input[owner].Floats) {
+				owner = member - 1
 			}
 			s := &input[member-1]
 			points := s.Floats
@@ -318,7 +336,13 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 			continue
 		}
 		if s.Floats == nil {
-			s.Floats = ev.getFPointSliceExact(count)
+			// This group's inputs have all been read. Transfer a suitably
+			// sized buffer to the result and release it with that result.
+			if reuseOutput && cap(input[owner].Floats) >= count {
+				s.Floats, input[owner].Floats = input[owner].Floats[:0], nil
+			} else {
+				s.Floats = ev.getFPointSliceExact(count)
+			}
 		}
 		for i := range count {
 			index := i
@@ -328,7 +352,7 @@ func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemTy
 			a := &values[index]
 			v := a.value
 			if op == parser.SUM {
-				v += a.correction
+				v = finishFloatSum(v, a.correction)
 			}
 			s.Floats = append(s.Floats, FPoint{T: ev.startTimestamp + int64(index)*ev.interval, F: v})
 			s.DropName = a.dropName

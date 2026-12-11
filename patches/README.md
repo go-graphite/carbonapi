@@ -62,3 +62,14 @@ the full interval.
 | `prometheus-range-join-key-lookup.patch` | Probe join maps with a reusable byte buffer and retain owned keys for new entries. | Compare join order, labels, and conflict errors. |
 | `prometheus-aggregate-pushdown-result.patch` | Evaluate acknowledged grouped series on the original grid and use their backend order. | Compare fallback and acknowledged responses including stale steps. |
 | `prometheus-reuse-counter-windows.patch` | Reuse a counter window while both sample boundaries stay unchanged. | Compare floating-point results and sample counts across advancing windows. |
+| `prometheus-range-pushdown-result.patch` | Read acknowledged range results directly on their grid. | Compare negotiated and local responses over dense, sparse and declined windows. |
+| `prometheus-size-pushed-range-points.patch` | Size series by decoded point counts and the evaluator grid. | Compare complete and clipped query grids. |
+| `prometheus-decode-constant-range-grid.patch` | Expand verified constant XOR grids in bulk. | Compare with the iterator for constant floats, signed zero, NaN and irregular grids. |
+| `prometheus-divide-float-range-by-constant.patch` | Divide in place on a proven step-invariant scalar grid. | Compare float and signed-zero results with ordinary evaluation. |
+| `prometheus-reuse-float-aggregation-output.patch` | Give a consumed input's buffer to its group result. | Compare dense and sparse groups, including mixed histogram inputs. |
+| `prometheus-skip-float-aggregation-input-copy.patch` | Release whole-series aggregation inputs directly. | Compare group order, points and sample limits with the step evaluator. |
+| `prometheus-reuse-float-binary-matrix.patch` | Reuse the consumed series array for a float binary result. | Compare matches, missing steps and output order. |
+| `prometheus-canonical-group-sum-nan.patch` | Canonicalize strict grouped SUM NaNs across evaluation paths. | Check NaN wire values and signed zero. |
+| `prometheus-skip-unrecorded-trace-formatting.patch` | Format trace attributes only for recording spans. | Check recorded query and selector attributes. |
+| `prometheus-size-range-output-points.patch` | Reuse a scratch row for sparse range output. | Compare single- and multi-series range output. |
+| `prometheus-test-range-point-pool-bytes.patch` | Pin idle backing-array bytes in the large strict float pool. | Fill each large class with its maximum capacity and check the total and oversized rejection. |
