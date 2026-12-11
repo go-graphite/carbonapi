@@ -102,6 +102,9 @@ github.com/gogo/protobuf/sortkeys
 # github.com/golang/protobuf v1.5.4
 ## explicit; go 1.17
 github.com/golang/protobuf/ptypes/empty
+# github.com/golang/snappy v1.0.0
+## explicit
+github.com/golang/snappy
 # github.com/gomodule/redigo v1.9.2
 ## explicit; go 1.17
 github.com/gomodule/redigo/redis
@@ -196,6 +199,7 @@ github.com/prometheus/prometheus/model/labels
 github.com/prometheus/prometheus/model/metadata
 github.com/prometheus/prometheus/model/timestamp
 github.com/prometheus/prometheus/model/value
+github.com/prometheus/prometheus/prompb
 github.com/prometheus/prometheus/promql
 github.com/prometheus/prometheus/promql/parser
 github.com/prometheus/prometheus/promql/parser/posrange
