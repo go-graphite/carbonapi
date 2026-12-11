@@ -48,14 +48,30 @@ func selectBackends(urls []string, groups []types.BackendServer) ([]backend, err
 		if client == nil {
 			return nil, fmt.Errorf("prometheus backend %q matches multiple upstreams", base)
 		}
-		backends = append(backends, backend{url: base + "/prom/v1/select", client: client})
+		backends = append(backends, backend{url: base, client: client})
 	}
 	return backends, nil
 }
 
 func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, visit func(promwire.Series) error) error {
+	return b.readSelect(ctx, selectPath, req, func(body io.Reader) error {
+		return promwire.ReadSelectResponse(body, visit)
+	})
+}
+
+type selectHTTPError struct {
+	code    int
+	path    string
+	message string
+}
+
+func (e *selectHTTPError) Error() string {
+	return fmt.Sprintf("select backend returned HTTP %d", e.code)
+}
+
+func (b backend) readSelect(ctx context.Context, path string, req promwire.SelectRequest, read func(io.Reader) error) error {
 	body := promwire.EncodeSelectRequest(req)
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(body))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url+"/prom/v1/"+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -70,12 +86,17 @@ func (b backend) selectSeries(ctx context.Context, req promwire.SelectRequest, v
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("select backend returned HTTP %d", resp.StatusCode)
+		var message []byte
+		if path != selectPath || req.LabelsOnly {
+			message, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		}
+		return &selectHTTPError{code: resp.StatusCode, path: path, message: strings.TrimSuffix(string(message), "\n")}
 	}
 	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || contentType != promwire.ContentType {
 		return errors.New("unexpected select response content type")
 	}
-	return promwire.ReadSelectResponse(resp.Body, visit)
+	return read(resp.Body)
 }

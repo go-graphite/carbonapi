@@ -527,6 +527,47 @@ range window given by the engine. Queries with `@` modifiers, subqueries, or
 other expressions evaluate as a whole. Series limits apply after the parts have
 been combined.
 
+### Prometheus discovery and tenant stats
+
+With `prometheus.enabled: true`, these routes use the same configured prefix,
+upstream groups and tenant allowlist as queries.
+
+| Route | Methods |
+| --- | --- |
+| `/api/v1/labels` | GET, form POST |
+| `/api/v1/label/<name>/values` | GET |
+| `/api/v1/series` | GET, form POST |
+| `/api/v1/user_stats` | GET |
+
+The three discovery routes also accept the `/prometheus/api/v1/` mount.
+Discovery accepts inclusive `start` and `end` timestamps in RFC 3339 or Unix
+seconds. Repeating `match[]` unions selectors. Series discovery requires at
+least one selector. Results are sorted and deduplicated across selectors
+and upstreams. The optional `limit` truncates the merged result and adds a
+warning. Missing data returns an empty array.
+
+| Optional setting | Meaning | Default |
+| --- | --- | --- |
+| `prometheus.max_query_lookback` | Clamp discovery start to the configured age before the request. An expired window returns an empty result without reading storage. | `0s` reads the requested window. |
+| `prometheus.max_series_query_limit` | Return HTTP 422 when series discovery exceeds this many distinct series, including when a request supplies a smaller `limit`. | `0` disables the hard limit. |
+| `prometheus.tenant_federation_max_tenants` | Maximum number of distinct tenants in a pipe-delimited discovery scope. | `0` requires one tenant. |
+
+The proxy must authorize every tenant in a federated header. CarbonAPI checks
+the entire scope against the allowlist before reading any upstream. A scope
+with multiple distinct tenants adds the `__tenant_id__` label. Use this label
+in a selector to filter members of the authorized scope. A stored label
+with the same name is exposed as `original___tenant_id__`. Query and tenant
+stats requests continue to take a single tenant.
+
+Discovery expects the upstream to serve label names and values at
+`/prom/v1/labels` and `/prom/v1/label_values` and to support labels-only
+`/prom/v1/select` for series. The upstream owns any historical data and its
+cutover. CarbonAPI sends the authorized tenant and requested window through
+these same endpoints. Tenant stats read `/prom/v1/user_stats` from each
+upstream and sum the reported intake counts and rates. Configure disjoint
+intake shards for accurate statistics.
+
+
 # Carbonzipper configuration
 There are two types of configurations supported:
  1. Old-style - this is the one that was used in standalone zipper or in bookingcom's zipper

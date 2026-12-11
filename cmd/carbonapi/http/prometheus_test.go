@@ -71,7 +71,10 @@ func TestDisabledPrometheusPreservesClassicRoutes(t *testing.T) {
 	}
 	baseline := handlers.ProxyHeaders(handlers.CORS()(handlers.CompressHandler(classic)))
 	configured := WrapHandlers(disabled)
-	for _, path := range []string{"/version", "/metrics/find?query=foo.bar&format=json", "/api/v1/query?query=1", "/api/v1/query_range", "/api/v1/series"} {
+	for _, path := range []string{
+		"/version", "/metrics/find?query=foo.bar&format=json", "/api/v1/query?query=1", "/api/v1/query_range",
+		"/api/v1/series", "/api/v1/labels", "/api/v1/label/room/values", "/api/v1/user_stats", "/prometheus/api/v1/labels",
+	} {
 		want, got := serve(baseline, path), serve(configured, path)
 		if path == "/metrics/find?query=foo.bar&format=json" {
 			// The classic find handler generates a UUID for each request.
@@ -143,7 +146,13 @@ func TestEnabledPrometheusRouteRequiresTenant(t *testing.T) {
 		{http.MethodGet, "/metrics/api/v1/query_range?query=1&start=0&end=2&step=1", "demo", 200},
 		{http.MethodGet, "/metrics/api/v1/query_range", "other", 401},
 		{http.MethodPut, "/metrics/api/v1/query_range", "demo", 405},
-		{http.MethodGet, "/metrics/api/v1/series", "demo", 404},
+		{http.MethodGet, "/metrics/api/v1/series", "demo", 400},
+		{http.MethodGet, "/metrics/api/v1/series", "other", 401},
+		{http.MethodPost, "/metrics/api/v1/labels?start=invalid", "demo", 400},
+		{http.MethodGet, "/metrics/api/v1/label/room/values?limit=-1", "demo", 400},
+		{http.MethodGet, "/metrics/prometheus/api/v1/labels", "other", 401},
+		{http.MethodGet, "/metrics/api/v1/user_stats", "other", 401},
+		{http.MethodGet, "/api/v1/series", "demo", 404},
 		{http.MethodGet, "/api/v1/query_range", "demo", 404},
 		{http.MethodGet, "/api/v1/query", "demo", 404},
 	} {

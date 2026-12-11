@@ -33,6 +33,7 @@ type API struct {
 	backends      []backend
 	tenants       map[string]struct{}
 	splitInterval time.Duration
+	discovery     DiscoveryOptions
 }
 
 // New binds the enabled endpoints to explicit upstream URLs and tenant IDs.
@@ -42,6 +43,14 @@ func New(urls, tenants []string, groups []types.BackendServer) (*API, error) {
 
 // NewWithSplitInterval enables range splitting at the supplied interval. Zero uses whole queries.
 func NewWithSplitInterval(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration) (*API, error) {
+	return NewWithOptions(urls, tenants, groups, splitInterval, DiscoveryOptions{})
+}
+
+// NewWithOptions configures the optional discovery controls alongside range splitting.
+func NewWithOptions(urls, tenants []string, groups []types.BackendServer, splitInterval time.Duration, discovery DiscoveryOptions) (*API, error) {
+	if err := discovery.Validate(); err != nil {
+		return nil, err
+	}
 	if splitInterval < 0 || splitInterval%time.Millisecond != 0 {
 		return nil, errors.New("split interval must be zero or a positive whole number of milliseconds")
 	}
@@ -61,7 +70,7 @@ func NewWithSplitInterval(urls, tenants []string, groups []types.BackendServer, 
 		EnableAtModifier:         true,
 		EnableNegativeOffset:     true,
 	})
-	return &API{engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval}, nil
+	return &API{engine: engine, backends: backends, tenants: allowed, splitInterval: splitInterval, discovery: discovery}, nil
 }
 
 // Query executes a GET or form POST to /api/v1/query.
@@ -109,17 +118,25 @@ func (a *API) parseQueryForm(w http.ResponseWriter, r *http.Request) (string, bo
 	}
 	tenant, ok := a.authorizedTenant(r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", errors.New("tenant is not authorized"))
+		writeUnauthorized(w)
 		return "", false
 	}
+	return tenant, parsePrometheusForm(w, r)
+}
+
+func parsePrometheusForm(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, maxQueryFormSize)
 	}
 	if err := r.ParseForm(); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_data", err)
-		return "", false
+		return false
 	}
-	return tenant, true
+	return true
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	writeError(w, http.StatusUnauthorized, "unauthorized", errors.New("tenant is not authorized"))
 }
 
 func queryOptions(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc, promql.QueryOpts) {

@@ -67,3 +67,36 @@ func TestRejectMalformedSelectResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverySelectRequest(t *testing.T) {
+	// v1, tenant "demo", bounds 1..2, labels-only series, federation marker.
+	series := SelectRequest{Tenant: "demo", Start: 1, End: 2, LabelsOnly: true, FederatedDiscovery: true}
+	const wantSeries = "0801120464656d6f2001280238015a06736572696573800101"
+	if got := hex.EncodeToString(EncodeSelectRequest(series)); got != wantSeries {
+		t.Errorf("series request %s, want %s", got, wantSeries)
+	}
+	label := SelectRequest{Tenant: "demo", Start: 1, End: 2, Label: "room"}
+	const wantLabel = "0801120464656d6f200128024204726f6f6d"
+	if got := hex.EncodeToString(EncodeSelectRequest(label)); got != wantLabel {
+		t.Errorf("label request %s, want %s", got, wantLabel)
+	}
+}
+
+func TestReadLabelResponse(t *testing.T) {
+	b, err := hex.DecodeString("08011a04776573741a0465617374")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := ReadLabelResponse(bytes.NewReader(b), func(v string) error {
+		got = append(got, v)
+		return nil
+	}); err != nil || !slices.Equal(got, []string{"west", "east"}) {
+		t.Fatalf("read label frames %q, err %v", got, err)
+	}
+	for _, malformed := range [][]byte{b[:len(b)-1], {8, 1, 18, 0}, {8, 2}} {
+		if err := ReadLabelResponse(bytes.NewReader(malformed), func(string) error { return nil }); err == nil {
+			t.Errorf("accepted malformed label response %x", malformed)
+		}
+	}
+}

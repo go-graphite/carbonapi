@@ -1,4 +1,4 @@
-// Package promwire encodes the scalar subset of go-carbon's select protocol.
+// Package promwire encodes go-carbon's scalar and discovery select protocol.
 package promwire
 
 import (
@@ -77,6 +77,15 @@ func walk(b []byte, visit func(field) error) error {
 
 // ReadSelectResponse reads a v1 response one series at a time.
 func ReadSelectResponse(src io.Reader, visit func(Series) error) error {
+	return readResponse(src, visit, nil)
+}
+
+// ReadLabelResponse reads one value per frame from a label discovery response.
+func ReadLabelResponse(src io.Reader, visit func(string) error) error {
+	return readResponse(src, nil, visit)
+}
+
+func readResponse(src io.Reader, series func(Series) error, value func(string) error) error {
 	in := bufio.NewReader(src)
 	tag, err := binary.ReadUvarint(in)
 	if err != nil {
@@ -92,6 +101,10 @@ func ReadSelectResponse(src io.Reader, visit func(Series) error) error {
 	if v != version {
 		return errors.New("unsupported select response version")
 	}
+	frameField := protowire.Number(2)
+	if value != nil {
+		frameField = 3
+	}
 	for {
 		tag, err := binary.ReadUvarint(in)
 		if err == io.EOF {
@@ -100,7 +113,7 @@ func ReadSelectResponse(src io.Reader, visit func(Series) error) error {
 		if err != nil {
 			return err
 		}
-		if tag != uint64(protowire.EncodeTag(2, protowire.BytesType)) {
+		if tag != uint64(protowire.EncodeTag(frameField, protowire.BytesType)) {
 			return errFieldType
 		}
 		size, err := binary.ReadUvarint(in)
@@ -118,11 +131,17 @@ func ReadSelectResponse(src io.Reader, visit func(Series) error) error {
 		if frame.N != 0 {
 			return io.ErrUnexpectedEOF
 		}
+		if value != nil {
+			if err := value(string(b)); err != nil {
+				return err
+			}
+			continue
+		}
 		s, err := decodeSeries(b)
 		if err != nil {
 			return err
 		}
-		if err := visit(s); err != nil {
+		if err := series(s); err != nil {
 			return err
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/carbonapi/promapi"
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
 )
@@ -21,7 +22,7 @@ func TestPrometheusConfig(t *testing.T) {
 
 	empty := ""
 	SetUpViper(zap.NewNop(), &empty, true, "CARBONAPI_TEST")
-	if Config.Prometheus.Enabled || Config.Prometheus.SplitQueriesByInterval != 0 {
+	if Config.Prometheus.Enabled || Config.Prometheus.SplitQueriesByInterval != 0 || Config.Prometheus.Discovery != (promapi.DiscoveryOptions{}) {
 		t.Fatal("unexpected default Prometheus settings")
 	}
 
@@ -31,12 +32,15 @@ func TestPrometheusConfig(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "carbonapi.yaml")
-	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n  split_queries_by_interval: 6h\n")
+	data := []byte("prometheus:\n  enabled: true\n  backends: ['https://store.example.org']\n  allowed_tenants: ['demo']\n  split_queries_by_interval: 6h\n  max_query_lookback: 720h\n  max_series_query_limit: 100\n  tenant_federation_max_tenants: 2\n")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	SetUpViper(zap.NewNop(), &path, true, "CARBONAPI_TEST")
-	want := PrometheusConfig{Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}, SplitQueriesByInterval: 6 * time.Hour}
+	want := PrometheusConfig{
+		Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}, SplitQueriesByInterval: 6 * time.Hour,
+		Discovery: promapi.DiscoveryOptions{MaxQueryLookback: 720 * time.Hour, MaxSeriesQueryLimit: 100, TenantFederationMaxTenants: 2},
+	}
 	if !reflect.DeepEqual(Config.Prometheus, want) {
 		t.Errorf("decoded config %+v, want %+v", Config.Prometheus, want)
 	}
@@ -87,6 +91,19 @@ func TestPrometheusSplitInterval(t *testing.T) {
 		cfg.SplitQueriesByInterval = interval
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("invalid interval %v accepted", interval)
+		}
+	}
+}
+
+func TestPrometheusDiscoverySettings(t *testing.T) {
+	cfg := PrometheusConfig{Enabled: true, Backends: []string{"https://store.example.org"}, AllowedTenants: []string{"demo"}}
+	for _, opts := range []promapi.DiscoveryOptions{
+		{MaxQueryLookback: -time.Hour}, {MaxQueryLookback: time.Microsecond},
+		{MaxSeriesQueryLimit: -1}, {TenantFederationMaxTenants: -1},
+	} {
+		cfg.Discovery = opts
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("accepted invalid discovery options %+v", opts)
 		}
 	}
 }
