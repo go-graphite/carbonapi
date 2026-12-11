@@ -56,3 +56,5 @@ prometheus-skip-unrecorded-trace-formatting.patch
 prometheus-size-range-output-points.patch
 prometheus-test-range-point-pool-bytes.patch
 prometheus-pushed-range-rate-info.patch
+prometheus-strict-evaluation-sample-limit.patch
+prometheus-strict-chunk-select-metadata.patch

@@ -20,6 +20,7 @@ type QueryLimits struct {
 	Timeout                               time.Duration `mapstructure:"query_timeout"`
 	MaxSamples                            int           `mapstructure:"max_samples_per_query"`
 	MaxEstimatedMemoryConsumptionPerQuery int64         `mapstructure:"max_estimated_memory_consumption_per_query"`
+	MaxFetchedChunkBytes                  int64         `mapstructure:"max_fetched_chunk_bytes_per_query"`
 	MaxFetchedSeries                      int           `mapstructure:"max_fetched_series_per_query"`
 	MaxPoints                             int           `mapstructure:"max_points_per_query"`
 	MaxLength                             time.Duration `mapstructure:"max_query_length"`
@@ -29,6 +30,7 @@ type QueryLimits struct {
 
 func (l QueryLimits) Validate() error {
 	if l.MaxExpressionBytes < 0 || l.Timeout < 0 || l.MaxSamples < 0 || l.MaxFetchedSeries < 0 || l.MaxPoints < 0 ||
+		l.MaxFetchedChunkBytes < 0 ||
 		l.MaxLength < 0 || l.MaxTotalLength < 0 || l.MaxPartialLength < 0 || l.MaxEstimatedMemoryConsumptionPerQuery < 0 {
 		return errors.New("Prometheus query limits must be non-negative")
 	}
@@ -193,17 +195,19 @@ func (a *API) queryOptions(w http.ResponseWriter, r *http.Request, frontend bool
 	return ctx, cancel, opts
 }
 
-func (a *API) writeEvaluationError(w http.ResponseWriter, err error, frontend bool) {
+func (a *API) writeEvaluationError(w http.ResponseWriter, err error) {
 	var size *responseSizeError
 	var limit *queryLimitError
 	var timeout promql.ErrQueryTimeout
-	var samples promql.ErrTooManySamples
+	var chunkBytes fetchedChunkBytesLimitError
 	var memory promql.ErrEstimatedMemoryLimit
 	var fetched fetchedSeriesLimitError
 	var storeStatus *selectHTTPError
 	switch {
 	case errors.As(err, &size):
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large_entry", size)
+	case errors.As(err, &chunkBytes):
+		writeQueryError(w, chunkBytes)
 	case errors.As(err, &fetched):
 		writeQueryError(w, fetched)
 	case errors.As(err, &limit):
@@ -219,8 +223,6 @@ func (a *API) writeEvaluationError(w http.ResponseWriter, err error, frontend bo
 		writeError(w, http.StatusServiceUnavailable, "timeout", promql.ErrQueryTimeout("query execution"))
 	case errors.As(err, &memory):
 		writeQueryError(w, estimatedMemoryLimitError(memory.Limit))
-	case frontend && errors.As(err, &samples):
-		writeQueryError(w, exceededQueryLimit("max_samples_per_query", "max-samples-per-query", a.limits.MaxSamples))
 	default:
 		writeQueryError(w, err)
 	}
@@ -231,4 +233,12 @@ func estimatedMemoryLimitError(limit uint64) error {
 		" (err-mimir-max-estimated-memory-consumption-per-query). Consider reducing the time range and/or number of series selected by the query."+
 		" One way to reduce the number of selected series is to add more label matchers to the query."+
 		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-estimated-memory-consumption-per-query, or contact your service administrator.", limit)
+}
+
+type fetchedChunkBytesLimitError int64
+
+func (e fetchedChunkBytesLimitError) Error() string {
+	return fmt.Sprintf("the query exceeded the aggregated chunks size limit (limit: %d bytes) (err-mimir-max-chunks-bytes-per-query)."+
+		" Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query."+
+		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-fetched-chunk-bytes-per-query, or contact your service administrator.", int64(e))
 }

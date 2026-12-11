@@ -1,0 +1,33 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -835,8 +835,12 @@
+ 	}
+ 	defer querier.Close()
+ 
++	maxSamples := ng.maxSamplesPerQuery
+ 	var memory *estimatedMemory
+ 	if query.strictCompatibility {
++		// MQE bounds allocations through estimated memory. The sample cap
++		// belongs to Prometheus evaluation, including fallback queries.
++		maxSamples = math.MaxInt
+ 		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
+ 	}
+ 	if query.strictCompatibility && memory == nil && !query.sampleStats.EnablePerStepStats &&
+@@ -861,7 +865,7 @@
+ 			startTimestamp:           start,
+ 			endTimestamp:             start,
+ 			interval:                 1,
+-			maxSamples:               ng.maxSamplesPerQuery,
++			maxSamples:               maxSamples,
+ 			memory:                   memory,
+ 			logger:                   ng.logger,
+ 			lookbackDelta:            s.LookbackDelta,
+@@ -937,7 +941,7 @@
+ 		startTimestamp:           timeMilliseconds(s.Start),
+ 		endTimestamp:             timeMilliseconds(s.End),
+ 		interval:                 durationMilliseconds(s.Interval),
+-		maxSamples:               ng.maxSamplesPerQuery,
++		maxSamples:               maxSamples,
+ 		memory:                   memory,
+ 		logger:                   ng.logger,
+ 		lookbackDelta:            s.LookbackDelta,

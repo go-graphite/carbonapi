@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"time"
@@ -70,10 +71,15 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		}
 	}
 	req.Matchers = wireMatchers(matchers)
+	var chunkBytesLeft int64
+	if !q.remoteRead {
+		req.MaxChunkBytes = q.limits.MaxFetchedChunkBytes
+		chunkBytesLeft = req.MaxChunkBytes
+	}
 	positions := make(map[string]int)
 	var all []*series
 	var count int
-	sampleLimit := q.limits.defaults().MaxSamples
+	sampleLimit := 0
 	if q.readSamplesLeft != nil {
 		sampleLimit = *q.readSamplesLeft
 	}
@@ -85,9 +91,10 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 	var pushed, joinPeer bool
 	for _, b := range q.backends {
 		visit := func(in promwire.Series, sourceSeries bool) error {
-			// Charge the samples received, including duplicates across backends.
+			// Remote read has its own sample budget. Query evaluation accounts
+			// for samples in the selected engine, after the storage fetch.
 			n := len(in.Samples) + in.ChunkSamples
-			if !pushed && n > sampleLimit-count {
+			if q.readSamplesLeft != nil && n > sampleLimit-count {
 				return promql.ErrTooManySamples("query execution")
 			}
 			count += n
@@ -130,7 +137,7 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			return nil
 		}
 		var declinedRange selectCapabilities
-		if demand != nil && demand.rangeFunc != "" {
+		if req.MaxChunkBytes == 0 && demand != nil && demand.rangeFunc != "" {
 			rangeDemand := demand
 			demand = nil
 			capability := rangeCapability(rangeDemand.aggregate.Op)
@@ -168,8 +175,13 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 		var err error
 		offered, enhanced := demand.request(req)
 		switch {
+		case req.MaxChunkBytes > 0:
+			req.KeepSourceSeries = alignedStart != nil
+			err = b.selectWithChunkBytes(ctx, req, &chunkBytesLeft, func(row promwire.Series) error {
+				return visit(row, req.KeepSourceSeries)
+			})
 		case enhanced:
-			joinPeer, err = b.selectPlanned(ctx, offered, *alignedStart, sampleLimit, &pushed, visit)
+			joinPeer, err = b.selectPlanned(ctx, offered, *alignedStart, math.MaxInt, &pushed, visit)
 			if err != nil && ctx.Err() == nil {
 				// Enhanced reads have private state. Retry from the original
 				// bounds and matcher order before exposing any rows or error.
@@ -184,7 +196,10 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			var tooMany promql.ErrTooManySamples
 			var status *selectHTTPError
 			var fetched fetchedSeriesLimitError
+			var chunkBytes fetchedChunkBytesLimitError
 			switch {
+			case errors.As(err, &chunkBytes):
+				return storage.ErrSeriesSet(chunkBytes)
 			case errors.As(err, &fetched):
 				return storage.ErrSeriesSet(fetched)
 			case errors.As(err, &status) && status.code == http.StatusGatewayTimeout &&

@@ -278,7 +278,7 @@ func TestConfiguredQueryLimits(t *testing.T) {
 		},
 		{
 			name: "evaluation samples", path: "query_range?query=vector(1)&start=1000&end=1002&step=1",
-			limits: QueryLimits{MaxSamples: 1}, kind: "max_samples_per_query",
+			limits: QueryLimits{MaxSamples: 1}, kind: "query processing would load too many samples into memory in query execution",
 		},
 		{
 			name: "selector span", path: "query?query=rate(demo_temperature_celsius%5B4m%5D)&time=1000",

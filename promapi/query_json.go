@@ -184,7 +184,7 @@ func appendMillis(b []byte, at int64) []byte {
 
 func (a *API) writeQueryResult(w http.ResponseWriter, result *promql.Result, expression string, limit int, format queryFormat, frontend, checkSize bool, annotationExpr parser.Expr) {
 	if result.Err != nil {
-		a.writeEvaluationError(w, result.Err, frontend)
+		a.writeEvaluationError(w, result.Err)
 		return
 	}
 	if format == queryUnsupported {
@@ -200,7 +200,7 @@ func (a *API) writeQueryResult(w http.ResponseWriter, result *promql.Result, exp
 	if checkSize {
 		warnings, infos = responseAnnotations(result.Warnings, expression, frontend, false, positions)
 		if size := queryResponseSize(result.Value, warnings, infos); size >= maxResponseSize {
-			a.writeEvaluationError(w, &responseSizeError{size}, frontend)
+			a.writeEvaluationError(w, &responseSizeError{size})
 			return
 		}
 	}

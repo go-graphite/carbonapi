@@ -835,8 +835,12 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 	}
 	defer querier.Close()
 
+	maxSamples := ng.maxSamplesPerQuery
 	var memory *estimatedMemory
 	if query.strictCompatibility {
+		// MQE bounds allocations through estimated memory. The sample cap
+		// belongs to Prometheus evaluation, including fallback queries.
+		maxSamples = math.MaxInt
 		memory = newEstimatedMemory(query.estimatedMemoryLimit, s.Expr, s.Interval == 0)
 	}
 	if query.strictCompatibility && memory == nil && !query.sampleStats.EnablePerStepStats &&
@@ -861,7 +865,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 			startTimestamp:           start,
 			endTimestamp:             start,
 			interval:                 1,
-			maxSamples:               ng.maxSamplesPerQuery,
+			maxSamples:               maxSamples,
 			memory:                   memory,
 			logger:                   ng.logger,
 			lookbackDelta:            s.LookbackDelta,
@@ -937,7 +941,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		startTimestamp:           timeMilliseconds(s.Start),
 		endTimestamp:             timeMilliseconds(s.End),
 		interval:                 durationMilliseconds(s.Interval),
-		maxSamples:               ng.maxSamplesPerQuery,
+		maxSamples:               maxSamples,
 		memory:                   memory,
 		logger:                   ng.logger,
 		lookbackDelta:            s.LookbackDelta,
@@ -1187,6 +1191,16 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
 	var evalRange time.Duration
+	type chunkSelectMetadata interface {
+		ChunkSelectMetadataEnabled() bool
+		ChunkSelectEmpty(context.Context, parser.Expr, map[*parser.VectorSelector]*storage.SelectHints) bool
+	}
+	var selectorHints map[*parser.VectorSelector]*storage.SelectHints
+	var selectSeriesFor []func(bool)
+	metadata, checkMetadata := querier.(chunkSelectMetadata)
+	if strictCompatibility && checkMetadata && metadata.ChunkSelectMetadataEnabled() && !meterSteps && !ng.enableTypeAndUnitLabels && !ng.enableDelayedNameRemoval {
+		selectorHints = make(map[*parser.VectorSelector]*storage.SelectHints)
+	}
 
 	parser.Inspect(s.Expr, func(node parser.Node, path []parser.Node) error {
 		switch n := node.(type) {
@@ -1233,16 +1247,34 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 				}
 			}
 			evalRange = 0
-			if strictCompatibility && mqeDefersSelector(n, path) {
-				n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: selectSeries}
+			deferSelect := strictCompatibility && mqeDefersSelector(n, path)
+			open := func(empty bool) {
+				switch {
+				case empty:
+					n.UnexpandedSeriesSet = storage.EmptySeriesSet()
+				case deferSelect:
+					n.UnexpandedSeriesSet = &deferredSeriesSet{selectSeries: selectSeries}
+				default:
+					n.UnexpandedSeriesSet = selectSeries()
+				}
+			}
+			if selectorHints == nil {
+				open(false)
 			} else {
-				n.UnexpandedSeriesSet = selectSeries()
+				selectorHints[n] = hints
+				selectSeriesFor = append(selectSeriesFor, open)
 			}
 		case *parser.MatrixSelector:
 			evalRange = n.Range
 		}
 		return nil
 	})
+	if selectorHints != nil {
+		empty := metadata.ChunkSelectEmpty(ctx, s.Expr, selectorHints)
+		for _, open := range selectSeriesFor {
+			open(empty)
+		}
+	}
 }
 
 // mqeDefersSelector leaves demand-sensitive operands for the evaluator to open.
