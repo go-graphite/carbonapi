@@ -1,0 +1,42 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -69,9 +69,9 @@
+ 		return nil, false
+ 	}
+ 
+-	// Keep the input point slices intact for the pool and metadata. Cursors
+-	// are advanced in timestamp order, with left inputs visited in their
+-	// original order (after the same swap as VectorBinop).
++	// Each left point can produce at most one result. Write into the part
++	// of its slice already consumed by the cursor, preserving the original
++	// traversal order (after the same swap as VectorBinop).
+ 	cursors := make([]int, len(left)+len(right))
+ 	leftNext, rightNext := cursors[:len(left)], cursors[len(left):]
+ 	tempNumSamples := ev.currentSamples
+@@ -120,7 +120,7 @@
+ 			}
+ 
+ 			if slot.Floats == nil {
+-				slot.Floats = ev.getFPointSlice(numSteps)
++				slot.Floats = points[:0]
+ 				byHash[slot.hash] = i
+ 			}
+ 			slot.Floats = append(slot.Floats, FPoint{T: ts, F: f})
+@@ -132,10 +132,15 @@
+ 		ev.samplesStats.UpdatePeak(tempNumSamples + gathered)
+ 	}
+ 
+-	for _, matrix := range matrices {
+-		for _, series := range matrix {
++	// Only unmatched inputs remain owned by this evaluator. The outputs
++	// own the other left buffers until their consumer releases them.
++	for i, series := range left {
++		if slots[i].Floats == nil {
+ 			putFPointSlice(series.Floats, ev.strictCompatibility)
+ 		}
++	}
++	for _, series := range right {
++		putFPointSlice(series.Floats, ev.strictCompatibility)
+ 	}
+ 	// Use the original first-emission map assembly. The caller still applies
+ 	// MQE metadata order where needed and sorts the public range result.

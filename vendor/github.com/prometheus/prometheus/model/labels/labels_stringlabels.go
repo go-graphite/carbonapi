@@ -54,6 +54,12 @@ func decodeString(data string, index int) (string, int) {
 	return data[index : index+size], index + size
 }
 
+// MapKey returns the opaque encoding returned by Bytes as a string.
+// Like Labels, the key can only be kept while its backing storage is immutable.
+func (ls Labels) MapKey() string {
+	return ls.data
+}
+
 // Bytes returns an opaque, not-human-readable, encoding of ls, usable as a map key.
 // Encoding may change over time or between runs of Prometheus.
 func (ls Labels) Bytes(buf []byte) []byte {
@@ -486,12 +492,26 @@ func (b *Builder) Labels() Labels {
 		return b.base
 	}
 
+	bufSize := len(b.base.data) + labelsSize(b.add)
+	return Labels{data: yoloString(b.appendLabels(make([]byte, 0, bufSize)))}
+}
+
+// Overwrite writes modified labels into scratch, which can be reused after the
+// result and any strings borrowed from it are no longer in use.
+func (b *Builder) Overwrite(ls *Labels, scratch []byte) []byte {
+	if len(b.del) == 0 && len(b.add) == 0 {
+		*ls = b.base
+		return scratch
+	}
+	scratch = b.appendLabels(scratch[:0])
+	*ls = Labels{data: yoloString(scratch)}
+	return scratch
+}
+
+func (b *Builder) appendLabels(buf []byte) []byte {
 	slices.SortFunc(b.add, func(a, b Label) int { return strings.Compare(a.Name, b.Name) })
 	slices.Sort(b.del)
 	a, d := 0, 0
-
-	bufSize := len(b.base.data) + labelsSize(b.add)
-	buf := make([]byte, 0, bufSize)
 	for pos := 0; pos < len(b.base.data); {
 		oldPos := pos
 		var lName string
@@ -517,7 +537,7 @@ func (b *Builder) Labels() Labels {
 	for ; a < len(b.add); a++ {
 		buf = appendLabelTo(buf, &b.add[a])
 	}
-	return Labels{data: yoloString(buf)}
+	return buf
 }
 
 func marshalLabelsToSizedBuffer(lbls []Label, data []byte) int {

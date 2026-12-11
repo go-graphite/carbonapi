@@ -240,6 +240,20 @@ func (s *series) FloatOnly() bool {
 	return true
 }
 
+// OrderedFloats permits a forward-only range cursor over decoded float samples.
+// XOR chunks stay on the buffered path, which already handles chunk boundaries.
+func (s *series) OrderedFloats() bool {
+	if len(s.xorChunks) != 0 || len(s.samples) == 0 {
+		return false
+	}
+	for i, sample := range s.samples {
+		if sample.Histogram != nil || i > 0 && sample.Timestamp <= s.samples[i-1].Timestamp {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *series) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
 	if len(s.xorChunks) != 0 {
 		it, ok := reuse.(*xorIterator)

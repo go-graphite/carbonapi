@@ -148,9 +148,13 @@ func TestStrictGroupingBufferOwnership(t *testing.T) {
 	first, live := run("demo_window + 10", 5)
 	defer first.Close()
 	second, other := run("demo_window + 50", 5)
+	other.Floats[0].F = -99
 	second.Close()
-	third, _ := run("demo_window + 70", 5)
+	third, later := run("demo_window + 70", 5)
 	defer third.Close()
+	if later.Floats[0].F != 74 {
+		t.Fatalf("mutated result affected a later query: %+v", later.Floats[0])
+	}
 	if cap(live.Floats) >= 16 || cap(other.Floats) >= 16 {
 		t.Fatalf("short queries kept large buffers: %d and %d", cap(live.Floats), cap(other.Floats))
 	}

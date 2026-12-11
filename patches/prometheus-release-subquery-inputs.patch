@@ -1,0 +1,178 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1443,9 +1443,16 @@
+ 	meterSamples             map[*memoryPlanNode]map[string]memorySamples
+ }
+ 
++// The ordering code needs labels and counts after a parent's evaluator has
++// returned a child's point buffers to the pool.
++type mqeCompletedSeries struct {
++	labels []labels.Labels
++	count  int
++}
++
+ type mqeMetadataState struct {
+ 	series            map[parser.Expr][]labels.Labels
+-	matrices          map[parser.Expr]Matrix
++	completed         map[parser.Expr]mqeCompletedSeries
+ 	unknownSubqueries map[*parser.VectorSelector]struct{}
+ }
+ 
+@@ -2673,20 +2680,30 @@
+ func (ev *evaluator) evalWithMetadata(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+ 	if ev.mqeMetadata == nil {
+ 		ev.mqeMetadata = &mqeMetadataState{
+-			series:   make(map[parser.Expr][]labels.Labels),
+-			matrices: make(map[parser.Expr]Matrix),
++			series:    make(map[parser.Expr][]labels.Labels),
++			completed: make(map[parser.Expr]mqeCompletedSeries),
+ 		}
+ 		defer func() { ev.mqeMetadata = nil }()
++	}
++	// Save selector metadata before releasing the already consumed samples.
++	if vs, ok := expr.(*parser.VectorSelector); ok && ev.inSubquery && ev.memory == nil && ev.memoryPlan == nil {
++		defer ev.releaseSubquerySelect(vs)
+ 	}
+ 	result, warnings := ev.evalNode(ctx, expr)
+ 	if mat, ok := result.(Matrix); ok {
+ 		if !ev.mqeNeedsMetadata(expr, mat) {
+-			ev.mqeMetadata.matrices[expr] = mat
++			metadata := make([]labels.Labels, len(mat))
++			for i, s := range mat {
++				metadata[i] = s.Metric
++			}
++			ev.mqeMetadata.completed[expr] = mqeCompletedSeries{labels: metadata, count: len(mat)}
+ 			return result, warnings
+ 		}
+ 		if metadata, known := ev.mqeSeriesMetadata(expr, mat); known {
+ 			ev.mqeMetadata.series[expr] = metadata
+-			ev.mqeMetadata.matrices[expr] = mat
++			// Explicit metadata takes precedence. Keep the output count for
++			// callers that compare it with their own result length.
++			ev.mqeMetadata.completed[expr] = mqeCompletedSeries{count: len(mat)}
+ 			if len(mat) > 1 {
+ 				positions := make(map[string]int, len(mat))
+ 				for i, s := range mat {
+@@ -2705,7 +2722,7 @@
+ 				}
+ 			}
+ 		} else {
+-			delete(ev.mqeMetadata.matrices, expr)
++			delete(ev.mqeMetadata.completed, expr)
+ 		}
+ 	}
+ 	return result, warnings
+@@ -2891,15 +2908,20 @@
+ 		if err != nil {
+ 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
+ 		}
+-		sum := ev.prepareRangeSum(ctx, e, selVS.Series, numSteps)
++		series := selVS.Series
++		releaseSelect := ev.inSubquery && ev.mqeMetadata != nil && ev.memory == nil && ev.memoryPlan == nil && !matrixFromSubquery
++		if releaseSelect {
++			ev.releaseSubquerySelect(selVS)
++		}
++		sum := ev.prepareRangeSum(ctx, e, series, numSteps)
+ 		reuseOutput := ev.memory == nil && ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
+ 		var outputFloats []FPoint
+ 		var memory *memorySeries
+ 		if ev.memory != nil && !matrixFromSubquery && len(e.Args) == 1 && e.Func.Name != "absent_over_time" && meterRangeSelector(sel) {
+-			memory = ev.startMemorySeries(selVS.Series, nil, sel, e)
++			memory = ev.startMemorySeries(series, nil, sel, e)
+ 		}
+ 		window := newMemoryWindow(memory)
+-		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
++		mat := make(Matrix, 0, len(series)) // Output matrix.
+ 		offset := durationMilliseconds(selVS.Offset)
+ 		selRange := durationMilliseconds(sel.Range)
+ 
+@@ -2962,7 +2984,10 @@
+ 		// The cursor requires monotonically increasing window boundaries.
+ 		orderedFloatWindows := ev.inSubquery && floatWindow != nil && ev.memory == nil && ev.memoryPlan == nil &&
+ 			firstMax <= lastMax && firstMax-selRange < firstMax
+-		for i, s := range selVS.Series {
++		for i, s := range series {
++			if releaseSelect {
++				series[i] = nil
++			}
+ 			var estimated memorySeriesPoints
+ 			if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 				ev.error(err)
+@@ -3003,7 +3028,7 @@
+ 			// Use OR logic: drop name if either the function wants it OR the input wants it.
+ 			seriesDropName := dropName || inputDropName
+ 
+-			metric := selVS.Series[i].Labels()
++			metric := s.Labels()
+ 			switch {
+ 			case sum != nil:
+ 				metric = sum.input[i].metric
+@@ -3016,7 +3041,7 @@
+ 				Metric:   metric,
+ 				DropName: seriesDropName,
+ 			}
+-			inMatrix[0].Metric = selVS.Series[i].Labels()
++			inMatrix[0].Metric = s.Labels()
+ 			for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
+ 				step++
+ 				// Set the non-matrix arguments.
+@@ -6176,7 +6201,7 @@
+ func (ev *evaluator) mqeNeedsMetadata(expr parser.Expr, mat Matrix) bool {
+ 	changed := func(child parser.Expr) bool {
+ 		_, explicit := ev.mqeMetadata.series[child]
+-		_, complete := ev.mqeMetadata.matrices[child]
++		_, complete := ev.mqeMetadata.completed[child]
+ 		return explicit || !complete
+ 	}
+ 	switch e := expr.(type) {
+@@ -6188,7 +6213,7 @@
+ 		return len(mat) == 0 || changed(e.LHS) || changed(e.RHS) || ev.startTimestamp != ev.endTimestamp || e.VectorMatching != nil || e.Op.IsComparisonOperator() && !e.ReturnBool
+ 	case *parser.Call:
+ 		for _, arg := range e.Args {
+-			if (arg.Type() == parser.ValueTypeVector || arg.Type() == parser.ValueTypeMatrix) && (changed(arg) || len(mat) != len(ev.mqeMetadata.matrices[arg])) {
++			if (arg.Type() == parser.ValueTypeVector || arg.Type() == parser.ValueTypeMatrix) && (changed(arg) || len(mat) != ev.mqeMetadata.completed[arg].count) {
+ 				return true
+ 			}
+ 		}
+@@ -6203,18 +6228,26 @@
+ 	return false
+ }
+ 
++// A selector inside the serial subquery is read once. The sample evaluator
++// is done with it, but a parent can still need its headers for MQE order.
++func (ev *evaluator) releaseSubquerySelect(vs *parser.VectorSelector) {
++	if _, ok := ev.mqeMetadata.completed[vs]; !ok {
++		if metadata, known := ev.mqeExprMetadata(vs); known {
++			ev.mqeMetadata.series[vs] = metadata
++		}
++	}
++	vs.Series = nil
++	vs.UnexpandedSeriesSet = nil
++}
++
+ // MQE orders intermediate series using all metadata, including series with no
+ // samples at the evaluation time. Keep those labels separate from sample storage.
+ func (ev *evaluator) mqeExprMetadata(expr parser.Expr) ([]labels.Labels, bool) {
+ 	if metadata, ok := ev.mqeMetadata.series[expr]; ok {
+ 		return metadata, true
+ 	}
+-	if mat, ok := ev.mqeMetadata.matrices[expr]; ok {
+-		metadata := make([]labels.Labels, len(mat))
+-		for i, s := range mat {
+-			metadata[i] = s.Metric
+-		}
+-		return metadata, true
++	if completed, ok := ev.mqeMetadata.completed[expr]; ok {
++		return completed.labels, true
+ 	}
+ 	switch e := expr.(type) {
+ 	case *parser.VectorSelector:
+@@ -6486,7 +6519,7 @@
+ 			floats++
+ 		}
+ 	}
+-	if mat, complete := ev.mqeMetadata.matrices[expr.Args[0]]; complete && len(mat) == floats {
++	if series, complete := ev.mqeMetadata.completed[expr.Args[0]]; complete && series.count == floats {
+ 		if _, explicit := ev.mqeMetadata.series[expr.Args[0]]; !explicit {
+ 			return call([]Vector{input}, nil, expr.Args, enh)
+ 		}

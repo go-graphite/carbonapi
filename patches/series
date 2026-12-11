@@ -22,3 +22,16 @@ prometheus-estimated-memory-joins.patch
 prometheus-estimated-memory-subquery-boundary.patch
 prometheus-estimated-memory-empty-subquery.patch
 prometheus-estimated-memory-plan-coverage.patch
+prometheus-reuse-range-binary-points.patch
+prometheus-label-map-key.patch
+prometheus-reuse-group-label-scratch.patch
+prometheus-compact-group-output-labels.patch
+prometheus-reuse-vector-match-key-buffer.patch
+prometheus-size-sparse-fpoint-buffers.patch
+prometheus-vector-scalar-metadata.patch
+prometheus-empty-evaluation-grid.patch
+prometheus-subquery-float-cursor.patch
+prometheus-subquery-empty-steps.patch
+prometheus-release-subquery-inputs.patch
+prometheus-bound-range-point-pool.patch
+prometheus-reuse-single-input-sum-points.patch

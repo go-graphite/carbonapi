@@ -1,0 +1,139 @@
+--- a/vendor/github.com/prometheus/prometheus/model/labels/labels_stringlabels.go
++++ b/vendor/github.com/prometheus/prometheus/model/labels/labels_stringlabels.go
+@@ -492,12 +492,26 @@
+ 		return b.base
+ 	}
+ 
++	bufSize := len(b.base.data) + labelsSize(b.add)
++	return Labels{data: yoloString(b.appendLabels(make([]byte, 0, bufSize)))}
++}
++
++// Overwrite writes modified labels into scratch, which can be reused after the
++// result and any strings borrowed from it are no longer in use.
++func (b *Builder) Overwrite(ls *Labels, scratch []byte) []byte {
++	if len(b.del) == 0 && len(b.add) == 0 {
++		*ls = b.base
++		return scratch
++	}
++	scratch = b.appendLabels(scratch[:0])
++	*ls = Labels{data: yoloString(scratch)}
++	return scratch
++}
++
++func (b *Builder) appendLabels(buf []byte) []byte {
+ 	slices.SortFunc(b.add, func(a, b Label) int { return strings.Compare(a.Name, b.Name) })
+ 	slices.Sort(b.del)
+ 	a, d := 0, 0
+-
+-	bufSize := len(b.base.data) + labelsSize(b.add)
+-	buf := make([]byte, 0, bufSize)
+ 	for pos := 0; pos < len(b.base.data); {
+ 		oldPos := pos
+ 		var lName string
+@@ -523,7 +537,7 @@
+ 	for ; a < len(b.add); a++ {
+ 		buf = appendLabelTo(buf, &b.add[a])
+ 	}
+-	return Labels{data: yoloString(buf)}
++	return buf
+ }
+ 
+ func marshalLabelsToSizedBuffer(lbls []Label, data []byte) int {
+--- a/vendor/github.com/prometheus/prometheus/model/labels/labels_slicelabels.go
++++ b/vendor/github.com/prometheus/prometheus/model/labels/labels_slicelabels.go
+@@ -418,6 +418,12 @@
+ 	})
+ }
+ 
++// Overwrite writes the modified labels and returns the unused scratch buffer.
++func (b *Builder) Overwrite(ls *Labels, scratch []byte) []byte {
++	*ls = b.Labels()
++	return scratch
++}
++
+ // Labels returns the labels from the builder.
+ // If no modifications were made, the original labels are returned.
+ func (b *Builder) Labels() Labels {
+--- a/vendor/github.com/prometheus/prometheus/model/labels/labels_dedupelabels.go
++++ b/vendor/github.com/prometheus/prometheus/model/labels/labels_dedupelabels.go
+@@ -632,6 +632,12 @@
+ 	})
+ }
+ 
++// Overwrite writes the modified labels and returns the unused scratch buffer.
++func (b *Builder) Overwrite(ls *Labels, scratch []byte) []byte {
++	*ls = b.Labels()
++	return scratch
++}
++
+ // Labels returns the labels from the builder.
+ // If no modifications were made, the original labels are returned.
+ func (b *Builder) Labels() Labels {
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -5348,17 +5348,24 @@
+ }
+ 
+ func generateGroupingLabels(enh *EvalNodeHelper, metric labels.Labels, without bool, grouping []string) labels.Labels {
++	if b := groupingLabelBuilder(enh, metric, without, grouping); b != nil {
++		return b.Labels()
++	}
++	return labels.EmptyLabels()
++}
++
++func groupingLabelBuilder(enh *EvalNodeHelper, metric labels.Labels, without bool, grouping []string) *labels.Builder {
+ 	enh.resetBuilder(metric)
+ 	switch {
+ 	case without:
+ 		enh.lb.Del(grouping...)
+ 		enh.lb.Del(labels.MetricName)
+-		return enh.lb.Labels()
++		return enh.lb
+ 	case len(grouping) > 0:
+ 		enh.lb.Keep(grouping...)
+-		return enh.lb.Labels()
++		return enh.lb
+ 	default:
+-		return labels.EmptyLabels()
++		return nil
+ 	}
+ }
+ 
+@@ -6111,7 +6118,7 @@
+ 		}
+ 		if e.Op == parser.TOPK || e.Op == parser.BOTTOMK {
+ 			last := make(map[string]int, len(inner))
+-			enh := &EvalNodeHelper{}
++			enh := &EvalNodeHelper{strictCompatibility: true}
+ 			for i, ls := range inner {
+ 				group := generateGroupingLabels(enh, ls, e.Without, e.Grouping)
+ 				last[group.MapKey()] = i
+@@ -6127,13 +6134,22 @@
+ 		seen := make(map[string]bool, len(inner))
+ 		metadata := make([]labels.Labels, 0, len(inner))
+ 		enh := &EvalNodeHelper{}
++		var scratch []byte
+ 		for i := len(inner) - 1; i >= 0; i-- {
+-			ls := generateGroupingLabels(enh, inner[i], e.Without, e.Grouping)
+-			key := ls.String()
+-			if !seen[key] {
+-				seen[key] = true
+-				metadata = append(metadata, ls)
+-			}
++			ls := labels.EmptyLabels()
++			if b := groupingLabelBuilder(enh, inner[i], e.Without, e.Grouping); b != nil {
++				scratch = b.Overwrite(&ls, scratch)
++			}
++			// The scratch key is safe for lookup only. Store an owned key
++			// and label set for the last occurrence, as required by MQE order.
++			if seen[ls.MapKey()] {
++				continue
++			}
++			if labels.ImplementationName == "stringlabels" {
++				ls = ls.Copy()
++			}
++			seen[ls.MapKey()] = true
++			metadata = append(metadata, ls)
+ 		}
+ 		slices.Reverse(metadata)
+ 		return metadata, true

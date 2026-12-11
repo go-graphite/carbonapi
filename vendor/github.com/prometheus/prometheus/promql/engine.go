@@ -1443,9 +1443,16 @@ type evaluator struct {
 	meterSamples             map[*memoryPlanNode]map[string]memorySamples
 }
 
+// The ordering code needs labels and counts after a parent's evaluator has
+// returned a child's point buffers to the pool.
+type mqeCompletedSeries struct {
+	labels []labels.Labels
+	count  int
+}
+
 type mqeMetadataState struct {
 	series            map[parser.Expr][]labels.Labels
-	matrices          map[parser.Expr]Matrix
+	completed         map[parser.Expr]mqeCompletedSeries
 	unknownSubqueries map[*parser.VectorSelector]struct{}
 }
 
@@ -1792,6 +1799,18 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
 		matrixes[i] = val.(Matrix)
 	}
 
+	// Errors, annotations and sample counts from both children are already
+	// accounted for. A join with two empty inputs cannot produce points.
+	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths && binary != nil && matching != nil &&
+		len(matrixes[0]) == 0 && len(matrixes[1]) == 0 && ev.currentSamples <= ev.maxSamples {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
+		}
+		ev.samplesStats.UpdatePeak(ev.currentSamples)
+		ev.currentSamples = originalNumSamples
+		return Matrix{}, warnings
+	}
+
 	if ev.strictCompatibility && binary != nil && !ev.disableRangeFastPaths && numSteps > 1 {
 		if mat, ok := ev.rangeEvalFloatBinary(ctx, binary, matrixes, numSteps); ok {
 			ev.currentSamples = originalNumSamples + mat.TotalSamples()
@@ -1840,7 +1859,7 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
 		if ev.strictCompatibility && (matching.Card == parser.CardManyToOne || matching.Card == parser.CardOneToMany) {
 			enh.mqeExprs, enh.mqeMatrices = exprs, origMatrixes
 		}
-		sigf := vectorMatchKey(matching, make([]byte, 0, 1024))
+		sigf := vectorMatchKey(matching, make([]byte, 0, 1024), ev.strictCompatibility)
 
 		seriesHelpers = make([][]EvalSeriesHelper, len(exprs))
 		bufHelpers = make([][]EvalSeriesHelper, len(exprs))
@@ -1979,6 +1998,14 @@ func (ev *evaluator) rangeEvalWithMetadata(ctx context.Context, matching *parser
 }
 
 func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.AggregateExpr, sortedGrouping []string, inputMatrix Matrix, params *fParams) (Matrix, annotations.Annotations) {
+	// Parameterized aggregations must still validate their parameters and
+	// report warnings even when no series were selected.
+	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths && len(inputMatrix) == 0 && aggExpr.Param == nil && ev.currentSamples <= ev.maxSamples {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
+		}
+		return nil, nil
+	}
 	// Keep a copy of the original point slice so that it can be returned to the pool.
 	origMatrix := slices.Clone(inputMatrix)
 	defer func() {
@@ -2021,6 +2048,27 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 	slices.Reverse(result)
 	for i := range seriesToResult {
 		seriesToResult[i] = groupCount - 1 - seriesToResult[i]
+	}
+	if ev.strictCompatibility && ev.inSubquery && ev.memory == nil && !ev.disableRangeFastPaths && aggExpr.Op == parser.SUM {
+		// With one float input, every output point follows consumption of the
+		// point it replaces. Preserve the regular aggregation and its sample
+		// accounting, while transferring ownership of the points to the result.
+		owners := make([]int, len(result))
+		for i, group := range seriesToResult {
+			if owners[group] == 0 {
+				owners[group] = i + 1
+			} else {
+				owners[group] = -1
+			}
+		}
+		for i, owner := range owners {
+			if owner > 0 {
+				s := &origMatrix[owner-1]
+				if len(s.Histograms) == 0 {
+					result[i].Floats, s.Floats = s.Floats[:0], nil
+				}
+			}
+		}
 	}
 	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
 		dst := 0
@@ -2300,7 +2348,11 @@ func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, of
 					if memory != nil {
 						estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
 					}
-					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+					size := numSteps
+					if ev.strictCompatibility && ev.memory == nil {
+						size -= step
+					}
+					ss.Floats = ev.reuseOrGetFPointSlices(prevSS, size)
 				}
 				if recordOrigT {
 					// This is an info metric, where we want to track the original sample timestamp.
@@ -2385,15 +2437,18 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 		subqStart += subqInterval
 	}
 
-	// Subquery children always track per-step samples-read (independent of
-	// the parent's per-step setting) so MergeSamplesReadFromSubquery can
-	// attribute each subquery iteration to a parent step and drop iterations
-	// that fall in gaps between parent windows. The arrays don't escape this
-	// call.
+	// Multi-step parents use the child's per-step counts for window
+	// attribution. An instant parent uses the child's total. Keep the
+	// estimated-memory charge for the reference evaluator's allocations.
 	if m := ev.memory; m != nil && subqStart <= subqEnd {
 		m.slice(int((subqEnd-subqStart)/subqInterval)+1, 8)
 	}
-	childStats := stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
+	var childStats *stats.QuerySamples
+	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths && ev.numSteps() == 1 {
+		childStats = ev.samplesStats.NewChild()
+	} else {
+		childStats = stats.NewChildWithStepTracking(subqStart, subqEnd, subqInterval)
+	}
 	newEv := &evaluator{
 		startTimestamp:           subqStart,
 		endTimestamp:             subqEnd,
@@ -2646,28 +2701,38 @@ func mqeFixedLabel(expr parser.Expr, name string) bool {
 func (ev *evaluator) evalWithMetadata(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
 	if ev.mqeMetadata == nil {
 		ev.mqeMetadata = &mqeMetadataState{
-			series:   make(map[parser.Expr][]labels.Labels),
-			matrices: make(map[parser.Expr]Matrix),
+			series:    make(map[parser.Expr][]labels.Labels),
+			completed: make(map[parser.Expr]mqeCompletedSeries),
 		}
 		defer func() { ev.mqeMetadata = nil }()
+	}
+	// Save selector metadata before releasing the already consumed samples.
+	if vs, ok := expr.(*parser.VectorSelector); ok && ev.inSubquery && ev.memory == nil && ev.memoryPlan == nil {
+		defer ev.releaseSubquerySelect(vs)
 	}
 	result, warnings := ev.evalNode(ctx, expr)
 	if mat, ok := result.(Matrix); ok {
 		if !ev.mqeNeedsMetadata(expr, mat) {
-			ev.mqeMetadata.matrices[expr] = mat
+			metadata := make([]labels.Labels, len(mat))
+			for i, s := range mat {
+				metadata[i] = s.Metric
+			}
+			ev.mqeMetadata.completed[expr] = mqeCompletedSeries{labels: metadata, count: len(mat)}
 			return result, warnings
 		}
 		if metadata, known := ev.mqeSeriesMetadata(expr, mat); known {
 			ev.mqeMetadata.series[expr] = metadata
-			ev.mqeMetadata.matrices[expr] = mat
+			// Explicit metadata takes precedence. Keep the output count for
+			// callers that compare it with their own result length.
+			ev.mqeMetadata.completed[expr] = mqeCompletedSeries{count: len(mat)}
 			if len(mat) > 1 {
 				positions := make(map[string]int, len(mat))
 				for i, s := range mat {
-					positions[string(s.Metric.Bytes(nil))] = i
+					positions[s.Metric.MapKey()] = i
 				}
 				ordered := make(Matrix, 0, len(mat))
 				for _, ls := range metadata {
-					key := string(ls.Bytes(nil))
+					key := ls.MapKey()
 					if i, exists := positions[key]; exists {
 						ordered = append(ordered, mat[i])
 						delete(positions, key)
@@ -2678,7 +2743,7 @@ func (ev *evaluator) evalWithMetadata(ctx context.Context, expr parser.Expr) (pa
 				}
 			}
 		} else {
-			delete(ev.mqeMetadata.matrices, expr)
+			delete(ev.mqeMetadata.completed, expr)
 		}
 	}
 	return result, warnings
@@ -2864,15 +2929,20 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		if err != nil {
 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
 		}
-		sum := ev.prepareRangeSum(ctx, e, selVS.Series, numSteps)
+		series := selVS.Series
+		releaseSelect := ev.inSubquery && ev.mqeMetadata != nil && ev.memory == nil && ev.memoryPlan == nil && !matrixFromSubquery
+		if releaseSelect {
+			ev.releaseSubquerySelect(selVS)
+		}
+		sum := ev.prepareRangeSum(ctx, e, series, numSteps)
 		reuseOutput := ev.memory == nil && ev.strictCompatibility && ev.inSubquery && !ev.disableRangeFastPaths && numSteps > 1
 		var outputFloats []FPoint
 		var memory *memorySeries
 		if ev.memory != nil && !matrixFromSubquery && len(e.Args) == 1 && e.Func.Name != "absent_over_time" && meterRangeSelector(sel) {
-			memory = ev.startMemorySeries(selVS.Series, nil, sel, e)
+			memory = ev.startMemorySeries(series, nil, sel, e)
 		}
 		window := newMemoryWindow(memory)
-		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
+		mat := make(Matrix, 0, len(series)) // Output matrix.
 		offset := durationMilliseconds(selVS.Offset)
 		selRange := durationMilliseconds(sel.Range)
 
@@ -2931,7 +3001,14 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 		// DropName set, we should respect that.
 		dropName := (e.Func.Name != "last_over_time" && e.Func.Name != "first_over_time")
 		vectorVals := make([]Vector, len(e.Args)-1)
-		for i, s := range selVS.Series {
+		firstMax, lastMax := ev.startTimestamp-offset, ev.endTimestamp-offset
+		// The cursor requires monotonically increasing window boundaries.
+		orderedFloatWindows := ev.inSubquery && floatWindow != nil && ev.memory == nil && ev.memoryPlan == nil &&
+			firstMax <= lastMax && firstMax-selRange < firstMax
+		for i, s := range series {
+			if releaseSelect {
+				series[i] = nil
+			}
 			var estimated memorySeriesPoints
 			if err := contextDone(ctx, "expression evaluation"); err != nil {
 				ev.error(err)
@@ -2950,7 +3027,18 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 				floatWindow.lastReset = 0
 			}
 			chkIter = s.Iterator(chkIter)
-			it.Reset(chkIter)
+			var walkFloats bool
+			if orderedFloatWindows {
+				if ordered, ok := s.(interface{ OrderedFloats() bool }); ok {
+					walkFloats = ordered.OrderedFloats()
+				}
+			}
+			var cursor chunkenc.ValueType
+			if walkFloats {
+				cursor = chkIter.Next()
+			} else {
+				it.Reset(chkIter)
+			}
 
 			// Check if input series already wants to drop the name (e.g., from subquery).
 			inputDropName := false
@@ -2961,7 +3049,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 			// Use OR logic: drop name if either the function wants it OR the input wants it.
 			seriesDropName := dropName || inputDropName
 
-			metric := selVS.Series[i].Labels()
+			metric := s.Labels()
 			switch {
 			case sum != nil:
 				metric = sum.input[i].metric
@@ -2974,7 +3062,7 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 				Metric:   metric,
 				DropName: seriesDropName,
 			}
-			inMatrix[0].Metric = selVS.Series[i].Labels()
+			inMatrix[0].Metric = s.Labels()
 			for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
 				step++
 				// Set the non-matrix arguments.
@@ -3002,9 +3090,28 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 						mint -= durationMilliseconds(ev.lookbackDelta)
 						maxt += durationMilliseconds(ev.lookbackDelta)
 					}
-					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
+					if walkFloats {
+						floats = ev.matrixIterFloatSlice(chkIter, &cursor, mint, maxt, floats, floatWindow)
+					} else {
+						floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floats, histograms, startTimestamps, floatWindow, window)
+					}
 				}
 				if len(floats)+len(histograms) == 0 {
+					if walkFloats {
+						if cursor == chunkenc.ValNone {
+							break
+						}
+						if next := chkIter.AtT(); next > maxt {
+							// Round up to the first step that can include next.
+							// The loop increment accounts for one step.
+							skip := (uint64(next) - uint64(maxt) - 1) / uint64(ev.interval)
+							if skip >= uint64(numSteps-step-1) {
+								break
+							}
+							ts += int64(skip) * ev.interval
+							step += int(skip)
+						}
+					}
 					continue
 				}
 				// fullWindowCount reflects the matrix window consumed at this
@@ -3056,7 +3163,11 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 								if memory != nil {
 									estimated.floats = memory.slice(numSteps-step, memoryFloatPoint)
 								}
-								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, numSteps)
+								size := numSteps
+								if ev.strictCompatibility && ev.memory == nil {
+									size -= step
+								}
+								ss.Floats = ev.reuseOrGetFPointSlices(prevSS, size)
 							}
 							ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
 						}
@@ -3071,7 +3182,9 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr) (parser.Val
 					}
 				}
 				// Only buffer stepRange milliseconds from the second step on.
-				it.ReduceDelta(stepRange)
+				if !walkFloats {
+					it.ReduceDelta(stepRange)
+				}
 			}
 			if memory != nil {
 				memory.finish(i, ss, ev, estimated)
@@ -3503,9 +3616,14 @@ func (ev *evaluator) vectorSelectorSingle(it *storage.MemoizedSeriesIterator, of
 	return st, t, v, h, true
 }
 
+const (
+	strictSmallFPointClasses = 8  // up to 255 points
+	retainedFPointSlices     = 64 // per large strict size class
+)
+
 var (
 	fPointPool        zeropool.Pool[[]FPoint]
-	strictFPointPools [bits.UintSize]zeropool.Pool[[]FPoint]
+	strictFPointPools [strictSmallFPointClasses]zeropool.Pool[[]FPoint]
 	hPointPool        zeropool.Pool[[]HPoint]
 
 	// matrixSelectorHPool holds reusable histogram slices used by the matrix
@@ -3516,6 +3634,16 @@ var (
 	matrixSelectorHPool zeropool.Pool[[]HPoint]
 )
 
+// The large strict classes have a fixed number of slots. Float points contain
+// no pointers, and a query can return many more slices than the pool retains.
+var largeStrictFPointPools = func() []chan []FPoint {
+	pools := make([]chan []FPoint, bits.Len(uint(maxPointsSliceSize))-len(strictFPointPools))
+	for i := range pools {
+		pools[i] = make(chan []FPoint, retainedFPointSlices)
+	}
+	return pools
+}()
+
 func (ev *evaluator) getFPointSlice(sz int) []FPoint {
 	if !ev.strictCompatibility {
 		if p := fPointPool.Get(); p != nil {
@@ -3524,7 +3652,20 @@ func (ev *evaluator) getFPointSlice(sz int) []FPoint {
 		return make([]FPoint, 0, min(sz, maxPointsSliceSize))
 	}
 	sz = min(sz, maxPointsSliceSize)
-	if p := strictFPointPools[bits.Len(uint(sz))].Get(); p != nil && cap(p) >= sz {
+	if sz == 0 {
+		return make([]FPoint, 0)
+	}
+	class := bits.Len(uint(sz)) - 1
+	var p []FPoint
+	if class < len(strictFPointPools) {
+		p = strictFPointPools[class].Get()
+	} else {
+		select {
+		case p = <-largeStrictFPointPools[class-len(strictFPointPools)]:
+		default:
+		}
+	}
+	if cap(p) >= sz {
 		return p
 	}
 	return make([]FPoint, 0, sz)
@@ -3539,8 +3680,18 @@ func putFPointSlice(p []FPoint, strict bool) {
 		}
 		return
 	}
-	if n := cap(p); n > 0 && n <= maxPointsSliceSize {
-		strictFPointPools[bits.Len(uint(n))].Put(p[:0])
+	n := cap(p)
+	if n == 0 || n > maxPointsSliceSize {
+		return
+	}
+	class := bits.Len(uint(n)) - 1
+	if class < len(strictFPointPools) {
+		strictFPointPools[class].Put(p[:0])
+		return
+	}
+	select {
+	case largeStrictFPointPools[class-len(strictFPointPools)] <- p[:0]:
+	default:
 	}
 }
 
@@ -3666,6 +3817,61 @@ func (w *floatRangeWindow) observe(points []FPoint, f float64) {
 	if w != nil && len(points) > 0 && f < points[len(points)-1].F {
 		w.lastReset = len(points)
 	}
+}
+
+// matrixIterFloatSlice advances an ordered float iterator and keeps the
+// overlapping samples directly in floats. The current iterator point stays
+// positioned at or past maxt so the next step can consume it without a ring.
+func (ev *evaluator) matrixIterFloatSlice(
+	it chunkenc.Iterator, cursor *chunkenc.ValueType, mint, maxt int64, floats []FPoint, window *floatRangeWindow,
+) []FPoint {
+	drop := 0
+	for drop < len(floats) && floats[drop].T <= mint {
+		drop++
+	}
+	ev.currentSamples -= drop
+	window.lastReset = max(0, window.lastReset-drop)
+	if drop != 0 {
+		copy(floats, floats[drop:])
+		floats = floats[:len(floats)-drop]
+	}
+
+	if *cursor != chunkenc.ValNone && it.AtT() < mint {
+		*cursor = it.Seek(mint)
+	}
+	after := mint
+	if len(floats) != 0 {
+		after = floats[len(floats)-1].T
+	}
+	previous := len(floats)
+	for *cursor != chunkenc.ValNone {
+		t, f := it.At()
+		if t > maxt {
+			break
+		}
+		if t > after && !value.IsStaleNaN(f) {
+			if floats == nil {
+				floats = ev.getFPointSlice(16)
+			}
+			window.observe(floats, f)
+			floats = append(floats, FPoint{T: t, F: f})
+		}
+		if t == maxt {
+			break
+		}
+		*cursor = it.Next()
+	}
+	if *cursor == chunkenc.ValNone {
+		if err := it.Err(); err != nil {
+			ev.error(err)
+		}
+	}
+	ev.currentSamples += len(floats) - previous
+	if ev.currentSamples > ev.maxSamples {
+		ev.error(ErrTooManySamples(env))
+	}
+	ev.samplesStats.UpdatePeak(ev.currentSamples)
+	return floats
 }
 
 // matrixIterSlice populates a matrix vector covering the requested range for a
@@ -4334,7 +4540,7 @@ func (ev *evaluator) VectorscalarBinop(op parser.ItemType, lhs Vector, rhs Scala
 			lhsSample.H = histogram
 			if changesMetricSchema(op) || returnBool {
 				if !ev.enableDelayedNameRemoval {
-					lhsSample.Metric = lhsSample.Metric.DropReserved(schema.IsMetadataLabel)
+					lhsSample.Metric = dropScalarMetricName(lhsSample.Metric, ev.strictCompatibility)
 				}
 				lhsSample.DropName = true
 			}
@@ -4342,6 +4548,13 @@ func (ev *evaluator) VectorscalarBinop(op parser.ItemType, lhs Vector, rhs Scala
 		}
 	}
 	return enh.Out, lastErr
+}
+
+func dropScalarMetricName(metric labels.Labels, preserveTypeAndUnit bool) labels.Labels {
+	if preserveTypeAndUnit {
+		return metric.DropMetricName()
+	}
+	return metric.DropReserved(schema.IsMetadataLabel)
 }
 
 // scalarBinop evaluates a binary operation between two Scalars.
@@ -5348,17 +5561,34 @@ func generateGroupingKey(metric labels.Labels, grouping []string, without bool, 
 }
 
 func generateGroupingLabels(enh *EvalNodeHelper, metric labels.Labels, without bool, grouping []string) labels.Labels {
+	if b := groupingLabelBuilder(enh, metric, without, grouping); b != nil {
+		if enh.strictCompatibility && labels.ImplementationName == "stringlabels" {
+			// Grouping can discard most of the input labels. Reuse scratch for
+			// projection and retain only the bytes in the resulting label set.
+			var group labels.Labels
+			enh.lblResultBuf = b.Overwrite(&group, enh.lblResultBuf)
+			if labels.Equal(group, metric) {
+				return metric
+			}
+			return group.Copy()
+		}
+		return b.Labels()
+	}
+	return labels.EmptyLabels()
+}
+
+func groupingLabelBuilder(enh *EvalNodeHelper, metric labels.Labels, without bool, grouping []string) *labels.Builder {
 	enh.resetBuilder(metric)
 	switch {
 	case without:
 		enh.lb.Del(grouping...)
 		enh.lb.Del(labels.MetricName)
-		return enh.lb.Labels()
+		return enh.lb
 	case len(grouping) > 0:
 		enh.lb.Keep(grouping...)
-		return enh.lb.Labels()
+		return enh.lb
 	default:
-		return labels.EmptyLabels()
+		return nil
 	}
 }
 
@@ -5897,7 +6127,7 @@ func (ev *evaluator) mqeEmptyBinary(ctx context.Context, expr *parser.BinaryExpr
 	if !known || len(right) == 0 {
 		return known, warnings
 	}
-	key := vectorMatchKey(matching, nil)
+	key := vectorMatchKey(matching, nil, true)
 	if key(left[0]) == key(right[0]) {
 		return false, warnings
 	}
@@ -6030,7 +6260,7 @@ func mqeConstantScalar(expr parser.Expr) bool {
 func (ev *evaluator) mqeNeedsMetadata(expr parser.Expr, mat Matrix) bool {
 	changed := func(child parser.Expr) bool {
 		_, explicit := ev.mqeMetadata.series[child]
-		_, complete := ev.mqeMetadata.matrices[child]
+		_, complete := ev.mqeMetadata.completed[child]
 		return explicit || !complete
 	}
 	switch e := expr.(type) {
@@ -6042,7 +6272,7 @@ func (ev *evaluator) mqeNeedsMetadata(expr parser.Expr, mat Matrix) bool {
 		return len(mat) == 0 || changed(e.LHS) || changed(e.RHS) || ev.startTimestamp != ev.endTimestamp || e.VectorMatching != nil || e.Op.IsComparisonOperator() && !e.ReturnBool
 	case *parser.Call:
 		for _, arg := range e.Args {
-			if (arg.Type() == parser.ValueTypeVector || arg.Type() == parser.ValueTypeMatrix) && (changed(arg) || len(mat) != len(ev.mqeMetadata.matrices[arg])) {
+			if (arg.Type() == parser.ValueTypeVector || arg.Type() == parser.ValueTypeMatrix) && (changed(arg) || len(mat) != ev.mqeMetadata.completed[arg].count) {
 				return true
 			}
 		}
@@ -6057,18 +6287,26 @@ func (ev *evaluator) mqeNeedsMetadata(expr parser.Expr, mat Matrix) bool {
 	return false
 }
 
+// A selector inside the serial subquery is read once. The sample evaluator
+// is done with it, but a parent can still need its headers for MQE order.
+func (ev *evaluator) releaseSubquerySelect(vs *parser.VectorSelector) {
+	if _, ok := ev.mqeMetadata.completed[vs]; !ok {
+		if metadata, known := ev.mqeExprMetadata(vs); known {
+			ev.mqeMetadata.series[vs] = metadata
+		}
+	}
+	vs.Series = nil
+	vs.UnexpandedSeriesSet = nil
+}
+
 // MQE orders intermediate series using all metadata, including series with no
 // samples at the evaluation time. Keep those labels separate from sample storage.
 func (ev *evaluator) mqeExprMetadata(expr parser.Expr) ([]labels.Labels, bool) {
 	if metadata, ok := ev.mqeMetadata.series[expr]; ok {
 		return metadata, true
 	}
-	if mat, ok := ev.mqeMetadata.matrices[expr]; ok {
-		metadata := make([]labels.Labels, len(mat))
-		for i, s := range mat {
-			metadata[i] = s.Metric
-		}
-		return metadata, true
+	if completed, ok := ev.mqeMetadata.completed[expr]; ok {
+		return completed.labels, true
 	}
 	switch e := expr.(type) {
 	case *parser.VectorSelector:
@@ -6111,29 +6349,38 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
 		}
 		if e.Op == parser.TOPK || e.Op == parser.BOTTOMK {
 			last := make(map[string]int, len(inner))
-			enh := &EvalNodeHelper{}
+			enh := &EvalNodeHelper{strictCompatibility: true}
 			for i, ls := range inner {
 				group := generateGroupingLabels(enh, ls, e.Without, e.Grouping)
-				last[string(group.Bytes(nil))] = i
+				last[group.MapKey()] = i
 			}
 			metadata := slices.Clone(inner)
 			slices.SortStableFunc(metadata, func(a, b labels.Labels) int {
 				aGroup := generateGroupingLabels(enh, a, e.Without, e.Grouping)
 				bGroup := generateGroupingLabels(enh, b, e.Without, e.Grouping)
-				return last[string(aGroup.Bytes(nil))] - last[string(bGroup.Bytes(nil))]
+				return last[aGroup.MapKey()] - last[bGroup.MapKey()]
 			})
 			return metadata, true
 		}
 		seen := make(map[string]bool, len(inner))
 		metadata := make([]labels.Labels, 0, len(inner))
 		enh := &EvalNodeHelper{}
+		var scratch []byte
 		for i := len(inner) - 1; i >= 0; i-- {
-			ls := generateGroupingLabels(enh, inner[i], e.Without, e.Grouping)
-			key := ls.String()
-			if !seen[key] {
-				seen[key] = true
-				metadata = append(metadata, ls)
+			ls := labels.EmptyLabels()
+			if b := groupingLabelBuilder(enh, inner[i], e.Without, e.Grouping); b != nil {
+				scratch = b.Overwrite(&ls, scratch)
 			}
+			// The scratch key is safe for lookup only. Store an owned key
+			// and label set for the last occurrence, as required by MQE order.
+			if seen[ls.MapKey()] {
+				continue
+			}
+			if labels.ImplementationName == "stringlabels" {
+				ls = ls.Copy()
+			}
+			seen[ls.MapKey()] = true
+			metadata = append(metadata, ls)
 		}
 		slices.Reverse(metadata)
 		return metadata, true
@@ -6153,7 +6400,7 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
 			metadata := slices.Clone(inner)
 			if changesMetricSchema(e.Op) || e.ReturnBool {
 				for i := range metadata {
-					metadata[i] = metadata[i].DropReserved(schema.IsMetadataLabel)
+					metadata[i] = dropScalarMetricName(metadata[i], ev.strictCompatibility)
 				}
 			}
 			return metadata, true
@@ -6209,23 +6456,29 @@ func (ev *evaluator) mqeSeriesMetadata(expr parser.Expr, mat Matrix) ([]labels.L
 	return actual()
 }
 
-func vectorMatchKey(matching *parser.VectorMatching, buf []byte) func(labels.Labels) string {
+func vectorMatchKey(matching *parser.VectorMatching, buf []byte, reuseBuffer bool) func(labels.Labels) string {
 	names := slices.Clone(matching.MatchingLabels)
 	if !matching.On {
 		names = append(names, labels.MetricName)
 	}
 	slices.Sort(names)
 	return func(ls labels.Labels) string {
+		key := buf
 		if matching.On {
-			return string(ls.BytesWithLabels(buf, names...))
+			key = ls.BytesWithLabels(key, names...)
+		} else {
+			key = ls.BytesWithoutLabels(key, names...)
 		}
-		return string(ls.BytesWithoutLabels(buf, names...))
+		if reuseBuffer {
+			buf = key
+		}
+		return string(key)
 	}
 }
 
 func mqeBinaryMetadata(e *parser.BinaryExpr, left, right []labels.Labels) []labels.Labels {
 	matching := e.VectorMatching
-	key := vectorMatchKey(matching, nil)
+	key := vectorMatchKey(matching, nil, true)
 	if e.Op == parser.LOR {
 		lastLeft := make(map[string]int, len(left))
 		for i, ls := range left {
@@ -6245,7 +6498,7 @@ func mqeBinaryMetadata(e *parser.BinaryExpr, left, right []labels.Labels) []labe
 		seen := make(map[string]bool, len(metadata))
 		out := make([]labels.Labels, 0, len(metadata))
 		for i := len(metadata) - 1; i >= 0; i-- {
-			k := string(metadata[i].Bytes(nil))
+			k := metadata[i].MapKey()
 			if !seen[k] {
 				seen[k] = true
 				out = append(out, metadata[i])
@@ -6325,7 +6578,7 @@ func (ev *evaluator) mqeSort(expr *parser.Call, input Vector, call FunctionCall,
 			floats++
 		}
 	}
-	if mat, complete := ev.mqeMetadata.matrices[expr.Args[0]]; complete && len(mat) == floats {
+	if series, complete := ev.mqeMetadata.completed[expr.Args[0]]; complete && series.count == floats {
 		if _, explicit := ev.mqeMetadata.series[expr.Args[0]]; !explicit {
 			return call([]Vector{input}, nil, expr.Args, enh)
 		}
@@ -6337,12 +6590,12 @@ func (ev *evaluator) mqeSort(expr *parser.Call, input Vector, call FunctionCall,
 	present := make(map[string]Sample, floats)
 	for _, s := range input {
 		if s.H == nil {
-			present[string(s.Metric.Bytes(nil))] = s
+			present[s.Metric.MapKey()] = s
 		}
 	}
 	complete := make(Vector, 0, len(metadata))
 	for _, ls := range metadata {
-		s, ok := present[string(ls.Bytes(nil))]
+		s, ok := present[ls.MapKey()]
 		if !ok {
 			s = Sample{Metric: ls}
 		}
@@ -6353,7 +6606,7 @@ func (ev *evaluator) mqeSort(expr *parser.Call, input Vector, call FunctionCall,
 	output := ordered[:0]
 	for _, s := range ordered {
 		headers = append(headers, s.Metric)
-		if _, ok := present[string(s.Metric.Bytes(nil))]; ok {
+		if _, ok := present[s.Metric.MapKey()]; ok {
 			output = append(output, s)
 		}
 	}
@@ -6404,7 +6657,7 @@ func (ev *evaluator) mqeGroupedDuplicate(op parser.ItemType, matching *parser.Ve
 		if len(s.Histograms) != 0 {
 			return
 		}
-		byLabels[string(s.Metric.Bytes(nil))] = s
+		byLabels[s.Metric.MapKey()] = s
 	}
 	for _, ls := range one {
 		k := groupKey{key(ls), string(ls.BytesWithLabels(nil, include...))}
@@ -6414,7 +6667,7 @@ func (ev *evaluator) mqeGroupedDuplicate(op parser.ItemType, matching *parser.Ve
 			groups[k] = g
 			byMatch[k.match] = append(byMatch[k.match], g)
 		}
-		s, ok := byLabels[string(ls.Bytes(nil))]
+		s, ok := byLabels[ls.MapKey()]
 		if !ok {
 			s.Metric = ls
 		}
@@ -6425,12 +6678,12 @@ func (ev *evaluator) mqeGroupedDuplicate(op parser.ItemType, matching *parser.Ve
 	for _, ls := range many {
 		for _, g := range byMatch[key(ls)] {
 			metric := computeResultMetric(ls, g.series[0].Metric, op, matching, returnBool, helper)
-			byOutput[string(metric.Bytes(nil))] = g
+			byOutput[metric.MapKey()] = g
 		}
 	}
 	expr := &parser.BinaryExpr{Op: op, VectorMatching: matching, ReturnBool: returnBool}
 	for _, ls := range mqeBinaryMetadata(expr, left, right) {
-		g := byOutput[string(ls.Bytes(nil))]
+		g := byOutput[ls.MapKey()]
 		if g == nil || g.checked {
 			continue
 		}

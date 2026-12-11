@@ -1,0 +1,159 @@
+--- a/vendor/github.com/prometheus/prometheus/model/labels/labels_stringlabels.go
++++ b/vendor/github.com/prometheus/prometheus/model/labels/labels_stringlabels.go
+@@ -52,6 +52,12 @@
+ 	var size int
+ 	size, index = decodeSize(data, index)
+ 	return data[index : index+size], index + size
++}
++
++// MapKey returns the opaque encoding returned by Bytes as a string.
++// Like Labels, the key can only be kept while its backing storage is immutable.
++func (ls Labels) MapKey() string {
++	return ls.data
+ }
+ 
+ // Bytes returns an opaque, not-human-readable, encoding of ls, usable as a map key.
+--- a/vendor/github.com/prometheus/prometheus/model/labels/labels_slicelabels.go
++++ b/vendor/github.com/prometheus/prometheus/model/labels/labels_slicelabels.go
+@@ -35,6 +35,12 @@
+ func (ls Labels) Len() int           { return len(ls) }
+ func (ls Labels) Swap(i, j int)      { ls[i], ls[j] = ls[j], ls[i] }
+ func (ls Labels) Less(i, j int) bool { return ls[i].Name < ls[j].Name }
++
++// MapKey returns the opaque encoding returned by Bytes as a string.
++// Like Labels, the key can only be kept while its backing storage is immutable.
++func (ls Labels) MapKey() string {
++	return string(ls.Bytes(nil))
++}
+ 
+ // Bytes returns an opaque, not-human-readable, encoding of ls, usable as a map key.
+ // Encoding may change over time or between runs of Prometheus.
+--- a/vendor/github.com/prometheus/prometheus/model/labels/labels_dedupelabels.go
++++ b/vendor/github.com/prometheus/prometheus/model/labels/labels_dedupelabels.go
+@@ -141,6 +141,12 @@
+ 		num, index = decodeVarintRest(num, data, index)
+ 	}
+ 	return t.ToName(num), index
++}
++
++// MapKey returns the opaque encoding returned by Bytes as a string.
++// Like Labels, the key can only be kept while its backing storage is immutable.
++func (ls Labels) MapKey() string {
++	return string(ls.Bytes(nil))
+ }
+ 
+ // Bytes returns an opaque, not-human-readable, encoding of ls, usable as a map key.
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -2663,11 +2663,11 @@
+ 			if len(mat) > 1 {
+ 				positions := make(map[string]int, len(mat))
+ 				for i, s := range mat {
+-					positions[string(s.Metric.Bytes(nil))] = i
++					positions[s.Metric.MapKey()] = i
+ 				}
+ 				ordered := make(Matrix, 0, len(mat))
+ 				for _, ls := range metadata {
+-					key := string(ls.Bytes(nil))
++					key := ls.MapKey()
+ 					if i, exists := positions[key]; exists {
+ 						ordered = append(ordered, mat[i])
+ 						delete(positions, key)
+@@ -6114,13 +6114,13 @@
+ 			enh := &EvalNodeHelper{}
+ 			for i, ls := range inner {
+ 				group := generateGroupingLabels(enh, ls, e.Without, e.Grouping)
+-				last[string(group.Bytes(nil))] = i
++				last[group.MapKey()] = i
+ 			}
+ 			metadata := slices.Clone(inner)
+ 			slices.SortStableFunc(metadata, func(a, b labels.Labels) int {
+ 				aGroup := generateGroupingLabels(enh, a, e.Without, e.Grouping)
+ 				bGroup := generateGroupingLabels(enh, b, e.Without, e.Grouping)
+-				return last[string(aGroup.Bytes(nil))] - last[string(bGroup.Bytes(nil))]
++				return last[aGroup.MapKey()] - last[bGroup.MapKey()]
+ 			})
+ 			return metadata, true
+ 		}
+@@ -6245,7 +6245,7 @@
+ 		seen := make(map[string]bool, len(metadata))
+ 		out := make([]labels.Labels, 0, len(metadata))
+ 		for i := len(metadata) - 1; i >= 0; i-- {
+-			k := string(metadata[i].Bytes(nil))
++			k := metadata[i].MapKey()
+ 			if !seen[k] {
+ 				seen[k] = true
+ 				out = append(out, metadata[i])
+@@ -6337,12 +6337,12 @@
+ 	present := make(map[string]Sample, floats)
+ 	for _, s := range input {
+ 		if s.H == nil {
+-			present[string(s.Metric.Bytes(nil))] = s
++			present[s.Metric.MapKey()] = s
+ 		}
+ 	}
+ 	complete := make(Vector, 0, len(metadata))
+ 	for _, ls := range metadata {
+-		s, ok := present[string(ls.Bytes(nil))]
++		s, ok := present[ls.MapKey()]
+ 		if !ok {
+ 			s = Sample{Metric: ls}
+ 		}
+@@ -6353,7 +6353,7 @@
+ 	output := ordered[:0]
+ 	for _, s := range ordered {
+ 		headers = append(headers, s.Metric)
+-		if _, ok := present[string(s.Metric.Bytes(nil))]; ok {
++		if _, ok := present[s.Metric.MapKey()]; ok {
+ 			output = append(output, s)
+ 		}
+ 	}
+@@ -6404,7 +6404,7 @@
+ 		if len(s.Histograms) != 0 {
+ 			return
+ 		}
+-		byLabels[string(s.Metric.Bytes(nil))] = s
++		byLabels[s.Metric.MapKey()] = s
+ 	}
+ 	for _, ls := range one {
+ 		k := groupKey{key(ls), string(ls.BytesWithLabels(nil, include...))}
+@@ -6414,7 +6414,7 @@
+ 			groups[k] = g
+ 			byMatch[k.match] = append(byMatch[k.match], g)
+ 		}
+-		s, ok := byLabels[string(ls.Bytes(nil))]
++		s, ok := byLabels[ls.MapKey()]
+ 		if !ok {
+ 			s.Metric = ls
+ 		}
+@@ -6425,12 +6425,12 @@
+ 	for _, ls := range many {
+ 		for _, g := range byMatch[key(ls)] {
+ 			metric := computeResultMetric(ls, g.series[0].Metric, op, matching, returnBool, helper)
+-			byOutput[string(metric.Bytes(nil))] = g
++			byOutput[metric.MapKey()] = g
+ 		}
+ 	}
+ 	expr := &parser.BinaryExpr{Op: op, VectorMatching: matching, ReturnBool: returnBool}
+ 	for _, ls := range mqeBinaryMetadata(expr, left, right) {
+-		g := byOutput[string(ls.Bytes(nil))]
++		g := byOutput[ls.MapKey()]
+ 		if g == nil || g.checked {
+ 			continue
+ 		}
+--- a/vendor/github.com/prometheus/prometheus/promql/functions.go
++++ b/vendor/github.com/prometheus/prometheus/promql/functions.go
+@@ -2699,11 +2699,11 @@
+ 	last := make(map[string]int, len(inner))
+ 	for i, ls := range inner {
+ 		metadata[i] = transform(ls)
+-		last[string(metadata[i].Bytes(nil))] = i
++		last[metadata[i].MapKey()] = i
+ 	}
+ 	unique := metadata[:0]
+ 	for i, ls := range metadata {
+-		if last[string(ls.Bytes(nil))] == i {
++		if last[ls.MapKey()] == i {
+ 			unique = append(unique, ls)
+ 		}
+ 	}
