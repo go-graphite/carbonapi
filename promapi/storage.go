@@ -217,6 +217,9 @@ type series struct {
 
 func (s *series) Labels() labels.Labels { return s.labels }
 
+// Each evaluator owns its iterator over the immutable selected samples.
+func (*series) ConcurrentIterators() bool { return true }
+
 func (s *series) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
 	if len(s.xorChunks) != 0 {
 		it, ok := reuse.(*xorIterator)

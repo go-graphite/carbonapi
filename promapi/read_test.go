@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -317,6 +318,7 @@ func TestRemoteReadRoundTrip(t *testing.T) {
 				t.Fatalf("gzip response headers %v", w.Header())
 			}
 			equalRemoteRead(t, decodeRemoteResponse(t, w.Header(), w.Body.Bytes(), len(want.Results)), want)
+			t.Logf("remote read wire HTTP %d %v SHA-256 %x", w.Code, w.Header(), sha256.Sum256(w.Body.Bytes()))
 		})
 	}
 }

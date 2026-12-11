@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/go-graphite/carbonapi/promapi/internal/remote"
@@ -17,7 +16,6 @@ import (
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const readRequestLimit = 1 << 20
@@ -169,7 +167,7 @@ func (a *API) read(w http.ResponseWriter, r *http.Request, frontend bool) {
 		}
 		resp.Results[i] = result
 	}
-	data, err := marshalReadSamples(&resp)
+	data, err := resp.Marshal()
 	if err != nil {
 		writeReadError(w, err)
 		return
@@ -240,63 +238,6 @@ func readSampleSeries(ctx context.Context, s storage.Series, mint, maxt int64) (
 		}
 	}
 	return ts, it.Err()
-}
-
-// Generated proto3 encoders treat both signs of zero as the default. Write
-// the fixed64 explicitly when a series contains a negative zero.
-func marshalReadSamples(resp *prompb.ReadResponse) ([]byte, error) {
-	for _, result := range resp.Results {
-		for _, series := range result.Timeseries {
-			for _, s := range series.Samples {
-				if math.Float64bits(s.Value) == 1<<63 {
-					return marshalReadSamplesWithSignedZero(resp)
-				}
-			}
-		}
-	}
-	return resp.Marshal()
-}
-
-func marshalReadSamplesWithSignedZero(resp *prompb.ReadResponse) ([]byte, error) {
-	var out, rows, series, sample, tail []byte
-	for _, result := range resp.Results {
-		rows = rows[:0]
-		for _, ts := range result.Timeseries {
-			var err error
-			series, err = marshalReadField(series, &prompb.TimeSeries{Labels: ts.Labels})
-			if err != nil {
-				return nil, err
-			}
-			for _, s := range ts.Samples {
-				sample = sample[:0]
-				if bits := math.Float64bits(s.Value); bits != 0 {
-					sample = protowire.AppendFixed64(protowire.AppendTag(sample, 1, protowire.Fixed64Type), bits)
-				}
-				sample = appendProtoInt(sample, 2, s.Timestamp)
-				series = appendProtoMessage(series, 2, sample)
-			}
-			for i := range ts.Histograms {
-				tail, err = marshalReadField(tail, &ts.Histograms[i])
-				if err != nil {
-					return nil, err
-				}
-				series = appendProtoMessage(series, 4, tail)
-			}
-			rows = appendProtoMessage(rows, 1, series)
-		}
-		out = appendProtoMessage(out, 1, rows)
-	}
-	return out, nil
-}
-
-func marshalReadField(dst []byte, message interface {
-	Size() int
-	MarshalToSizedBuffer([]byte) (int, error)
-}) ([]byte, error) {
-	size := message.Size()
-	dst = slices.Grow(dst[:0], size)[:size]
-	_, err := message.MarshalToSizedBuffer(dst)
-	return dst, err
 }
 
 func writeReadError(w http.ResponseWriter, err error) {

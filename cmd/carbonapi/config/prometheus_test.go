@@ -38,6 +38,7 @@ func TestPrometheusConfig(t *testing.T) {
   backends: ['https://store.example.org']
   allowed_tenants: ['demo']
   split_queries_by_interval: 6h
+  engine: parallel
   max_query_lookback: 720h
   max_series_query_limit: 100
   tenant_federation_max_tenants: 2
@@ -73,6 +74,7 @@ func TestPrometheusConfig(t *testing.T) {
 			MaxLength: 2 * time.Hour, MaxTotalLength: 4 * time.Hour, MaxPartialLength: time.Hour,
 		},
 		Frontend: promapi.FrontendOptions{
+			Engine: "parallel",
 			Admission: promapi.AdmissionOptions{
 				MaxConcurrentQueries: 16, MaxConcurrentQueriesPerTenant: 4, MaxQueuedQueries: 64, MaxQueuedQueriesPerTenant: 16,
 			},
@@ -157,13 +159,14 @@ func TestPrometheusFrontendBudgetValidation(t *testing.T) {
 		"tenant queue above process queue": {Admission: promapi.AdmissionOptions{
 			MaxConcurrentQueries: 1, MaxQueuedQueries: 1, MaxQueuedQueriesPerTenant: 2,
 		}},
+		"unknown engine":                {Engine: "unknown"},
 		"missing coalescing byte cap":   {Coalesce: promapi.CoalesceOptions{MaxInflight: 1}},
 		"missing parse cache entry cap": {ParseCache: promapi.ParseCacheOptions{MaxBytes: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg.Frontend = opt
 			if err := cfg.Validate(); err == nil {
-				t.Fatal("accepted incomplete or negative frontend budgets")
+				t.Fatal("accepted invalid frontend settings")
 			}
 		})
 	}

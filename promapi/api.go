@@ -28,7 +28,7 @@ const (
 	defaultLookback  = 5 * time.Minute
 )
 
-// API serves the JSON query endpoints with a stock Prometheus engine.
+// API serves the JSON query endpoints with a patched Prometheus engine.
 type API struct {
 	engine        *promql.Engine
 	backends      []backend
@@ -42,14 +42,21 @@ type API struct {
 }
 
 // FrontendOptions controls optional scheduling and reuse across Prometheus
-// requests. The zero value leaves all three features disabled.
+// requests. The zero value leaves scheduling and reuse disabled and evaluates ranges serially.
 type FrontendOptions struct {
 	Admission  AdmissionOptions  `mapstructure:"admission"`
 	Coalesce   CoalesceOptions   `mapstructure:"coalesce"`
 	ParseCache ParseCacheOptions `mapstructure:"parse_cache"`
+	// Engine selects serial Prometheus evaluation or opt-in range parallelism.
+	Engine string `mapstructure:"engine"`
 }
 
 func (o FrontendOptions) Validate() error {
+	switch o.Engine {
+	case "", "prometheus", "parallel":
+	default:
+		return fmt.Errorf("prometheus.engine must be prometheus or parallel, got %q", o.Engine)
+	}
 	if err := o.Admission.Validate(); err != nil {
 		return err
 	}
@@ -103,7 +110,12 @@ func NewWithFrontendOptions(urls, tenants []string, groups []types.BackendServer
 		allowed[tenant] = struct{}{}
 	}
 	p := newCachingParser(queryParser, frontend.ParseCache)
+	parallelism := 0
+	if frontend.Engine == "parallel" {
+		parallelism = 4
+	}
 	engine := promql.NewEngine(promql.EngineOpts{
+		RangeParallelism:         parallelism,
 		Parser:                   p,
 		MaxSamples:               limits.MaxSamples,
 		Timeout:                  limits.Timeout,

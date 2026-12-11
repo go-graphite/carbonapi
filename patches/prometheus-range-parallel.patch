@@ -1,0 +1,700 @@
+diff --git a/vendor/github.com/prometheus/prometheus/promql/engine.go b/vendor/github.com/prometheus/prometheus/promql/engine.go
+index 42f47424..922cee0a 100644
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -189,6 +189,8 @@ type QueryOpts interface {
+ 
+ // query implements the Query interface.
+ type query struct {
++	rangeShards int
++
+ 	// Underlying data provider.
+ 	queryable storage.Queryable
+ 	// The original query string.
+@@ -210,6 +212,9 @@ type query struct {
+ 
+ type QueryOrigin struct{}
+ 
++// RangeShards reports time slices used by an opt-in parallel evaluation.
++func (q *query) RangeShards() int { return q.rangeShards }
++
+ // Statement implements the Query interface.
+ // Calling this after Exec may result in panic,
+ // see https://github.com/prometheus/prometheus/issues/8949.
+@@ -298,6 +303,14 @@ type QueryTracker interface {
+ 
+ // EngineOpts contains configuration options used when creating a new Engine.
+ type EngineOpts struct {
++	// RangeParallelism enables bounded parallel evaluation of independent time slices.
++	// Zero preserves the upstream evaluator.
++	RangeParallelism int
++	// Minimum estimated selected-series × steps; zero uses 1,000,000.
++	RangeParallelMinSamples int
++	// Minimum evaluation steps; zero uses 64.
++	RangeParallelMinSteps int
++
+ 	Logger             *slog.Logger
+ 	Reg                prometheus.Registerer
+ 	MaxSamples         int
+@@ -347,6 +360,10 @@ type EngineOpts struct {
+ // Engine handles the lifetime of queries from beginning to end.
+ // It is connected to a querier.
+ type Engine struct {
++	rangeParallelism        int
++	rangeParallelMinSamples int
++	rangeParallelMinSteps   int
++
+ 	logger                   *slog.Logger
+ 	metrics                  *engineMetrics
+ 	timeout                  time.Duration
+@@ -500,6 +517,9 @@ func NewEngine(opts EngineOpts) *Engine {
+ 		enableTypeAndUnitLabels:  opts.EnableTypeAndUnitLabels,
+ 		useStartTimestamps:       opts.UseStartTimestamps,
+ 		parser:                   opts.Parser,
++		rangeParallelism:         opts.RangeParallelism,
++		rangeParallelMinSamples:  opts.RangeParallelMinSamples,
++		rangeParallelMinSteps:    opts.RangeParallelMinSteps,
+ 	}
+ }
+ 
+@@ -865,6 +885,18 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
+ 	}
+ 
+ 	// Range evaluation.
++	var preparedWarnings annotations.Annotations
++	if ng.rangeParallelism > 1 && durationMilliseconds(s.Interval) > 0 && (timeMilliseconds(s.End)-timeMilliseconds(s.Start))/durationMilliseconds(s.Interval)+1 >= int64(ng.parallelMinSteps()) {
++		val, ws, used := ng.evalParallel(ctxInnerEval, query, s, querier)
++		preparedWarnings = ws
++		if used {
++			evalSpanTimer.Finish()
++			mat := val.(Matrix)
++			query.matrix = mat
++			ng.sortMatrixResult(ctx, query, mat)
++			return mat, ws, nil
++		}
++	}
+ 	evaluator := &evaluator{
+ 		startTimestamp:           timeMilliseconds(s.Start),
+ 		endTimestamp:             timeMilliseconds(s.End),
+@@ -881,6 +913,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
+ 	}
+ 	query.sampleStats.InitStepTracking(evaluator.startTimestamp, evaluator.endTimestamp, evaluator.interval)
+ 	val, warnings, err := evaluator.Eval(ctxInnerEval, s.Expr)
++	warnings.Merge(preparedWarnings)
+ 
+ 	evalSpanTimer.Finish()
+ 
+@@ -1213,6 +1246,7 @@ type evaluator struct {
+ 	enableDelayedNameRemoval bool
+ 	enableTypeAndUnitLabels  bool
+ 	useStartTimestamps       bool
++	rangeOptimizations       bool
+ 	querier                  storage.Querier
+ }
+ 
+@@ -1269,7 +1303,13 @@ type EvalSeriesHelper struct {
+ 	// metric{job="a", instance="1", other="x"} -> sigOrdinal 0
+ 	// metric{job="a", instance="1", other="y"} -> sigOrdinal 0
+ 	// metric{job="a", instance="2", other="x"} -> sigOrdinal 1
+-	sigOrdinal int
++	sigOrdinal    int
++	seriesOrdinal int
++}
++
++type cachedResultMetric struct {
++	metric labels.Labels
++	hash   uint64
+ }
+ 
+ // EvalNodeHelper stores extra information and caches for evaluating a single node across steps.
+@@ -1297,7 +1337,11 @@ type EvalNodeHelper struct {
+ 	matchedSigs        []map[uint64]struct{}
+ 	matchedSigsPresent []bool
+ 	resultMetric       map[string]labels.Labels
++	resultByOrdinal    map[[2]int]cachedResultMetric
++	rightOrdinals      []int
+ 	numSigs            int
++	outHashes          []uint64
++	firstMatched       []uint64
+ 
+ 	// For info series matching.
+ 	rightStrSigs map[string]Sample
+@@ -1494,7 +1538,13 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
+ 		Series
+ 		ts int64
+ 	}
+-	seriess := make(map[uint64]seriesAndTimestamp, biggestLen) // Output series by series hash.
++	var seriess map[uint64]seriesAndTimestamp
++	var seriesPointers map[uint64]*seriesAndTimestamp
++	if ev.rangeOptimizations {
++		seriesPointers = make(map[uint64]*seriesAndTimestamp, biggestLen)
++	} else {
++		seriess = make(map[uint64]seriesAndTimestamp, biggestLen)
++	}
+ 	tempNumSamples := ev.currentSamples
+ 
+ 	var (
+@@ -1535,12 +1585,12 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
+ 				strSig := sigf(series.Metric)
+ 
+ 				if sigOrd, ok := signatureToOrdinal[strSig]; ok {
+-					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd}
++					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd, seriesOrdinal: si + 1}
+ 					continue
+ 				}
+ 
+ 				signatureToOrdinal[strSig] = enh.numSigs
+-				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs}
++				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs, seriesOrdinal: si + 1}
+ 				enh.numSigs++
+ 			}
+ 		}
+@@ -1602,19 +1652,39 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
+ 		}
+ 
+ 		// Add samples in output vector to output series.
+-		for _, sample := range result {
+-			h := sample.Metric.Hash()
+-			ss, ok := seriess[h]
++		for i, sample := range result {
++			if !ev.rangeOptimizations {
++				h := sample.Metric.Hash()
++				ss, ok := seriess[h]
++				if ok {
++					if ss.ts == ts {
++						ev.errorf("vector cannot contain metrics with the same labelset")
++					}
++					ss.ts = ts
++				} else {
++					ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
++				}
++				addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
++				seriess[h] = ss
++				continue
++			}
++			var h uint64
++			if len(enh.outHashes) == len(result) {
++				h = enh.outHashes[i]
++			} else {
++				h = sample.Metric.Hash()
++			}
++			ss, ok := seriesPointers[h]
+ 			if ok {
+-				if ss.ts == ts { // If we've seen this output series before at this timestamp, it's a duplicate.
++				if ss.ts == ts {
+ 					ev.errorf("vector cannot contain metrics with the same labelset")
+ 				}
+ 				ss.ts = ts
+ 			} else {
+-				ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
++				ss = &seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
++				seriesPointers[h] = ss
+ 			}
+ 			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+-			seriess[h] = ss
+ 		}
+ 	}
+ 
+@@ -1626,10 +1696,13 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
+ 		}
+ 	}
+ 	// Assemble the output matrix. By the time we get here we know we don't have too many samples.
+-	mat := make(Matrix, 0, len(seriess))
++	mat := make(Matrix, 0, len(seriess)+len(seriesPointers))
+ 	for _, ss := range seriess {
+ 		mat = append(mat, ss.Series)
+ 	}
++	for _, ss := range seriesPointers {
++		mat = append(mat, ss.Series)
++	}
+ 	ev.currentSamples = originalNumSamples + mat.TotalSamples()
+ 	ev.samplesStats.UpdatePeak(ev.currentSamples)
+ 	return mat, warnings
+@@ -1673,6 +1746,16 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
+ 		}
+ 		seriesToResult[si] = index
+ 	}
++	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
++		dst := 0
++		for _, series := range result {
++			if len(series.Floats) > 0 {
++				result[dst] = series
++				dst++
++			}
++		}
++		return result[:dst], annos
++	}
+ 	groups := make([]groupedAggregation, groupCount)
+ 
+ 	var seriess map[uint64]Series
+@@ -3256,6 +3339,9 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 	// All samples from the rhs by their join signature ordinal.
+ 	rightSigs := enh.resetRightSigs()
+ 	rightSigsPresent := enh.resetSigsPresent()
++	if ev.rangeOptimizations && len(enh.rightOrdinals) == 0 {
++		enh.rightOrdinals = make([]int, enh.numSigs)
++	}
+ 
+ 	// Add all rhs samples to a map so we can easily find matches later.
+ 	// The rhs is guaranteed to be the 'one' side. Several samples with the same
+@@ -3276,6 +3362,9 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 			continue
+ 		}
+ 		rightSigs[sigOrd] = rs
++		if ev.rangeOptimizations {
++			enh.rightOrdinals[sigOrd] = rhsh[i].seriesOrdinal
++		}
+ 		rightSigsPresent[sigOrd] = true
+ 	}
+ 	duplicateError := func(sigOrd int) {
+@@ -3306,11 +3395,18 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 		matchedSigsPresent = enh.resetMatchedSigsPresent()
+ 	} else {
+ 		matchedSigs = enh.resetMatchedSigs()
++		if ev.rangeOptimizations {
++			matchedSigsPresent = enh.resetMatchedSigsPresent()
++			if enh.firstMatched == nil {
++				enh.firstMatched = make([]uint64, enh.numSigs)
++			}
++		}
+ 	}
+ 
+ 	var lastErr error
++	enh.outHashes = enh.outHashes[:0]
+ 
+-	doBinOp := func(ls, rs Sample, sigOrd int) {
++	doBinOp := func(ls, rs Sample, sigOrd int, ordinals [2]int) {
+ 		// Account for potentially swapped sidedness.
+ 		fl, fr := ls.F, rs.F
+ 		hl, hr := ls.H, rs.H
+@@ -3336,7 +3432,27 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 		}
+ 
+ 		dropMetricName := !ev.enableDelayedNameRemoval && returnBool
+-		metric := resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
++		var metric labels.Labels
++		var metricHash uint64
++		if ev.rangeOptimizations && ordinals[0] > 0 && ordinals[1] > 0 {
++			if enh.resultByOrdinal == nil {
++				enh.resultByOrdinal = make(map[[2]int]cachedResultMetric)
++			}
++			var ok bool
++			var cached cachedResultMetric
++			cached, ok = enh.resultByOrdinal[ordinals]
++			metric, metricHash = cached.metric, cached.hash
++			if !ok {
++				metric = computeResultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
++				metricHash = metric.Hash()
++				enh.resultByOrdinal[ordinals] = cachedResultMetric{metric, metricHash}
++			}
++		} else {
++			metric = resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
++			if ev.rangeOptimizations {
++				metricHash = metric.Hash()
++			}
++		}
+ 
+ 		if matching.Card == parser.CardOneToOne {
+ 			if matchedSigsPresent[sigOrd] {
+@@ -3347,23 +3463,49 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 			// In many-to-one matching the grouping labels have to ensure a unique metric
+ 			// for the result Vector. Check whether those labels have already been added for
+ 			// the same matching labels.
+-			insertSig := metric.Hash()
+-
+-			if matchedSigs[sigOrd] == nil {
+-				matchedSigs[sigOrd] = map[uint64]struct{}{}
++			var insertSig uint64
++			if ev.rangeOptimizations {
++				insertSig = metricHash
++			} else {
++				insertSig = metric.Hash()
+ 			}
+-			insertedSigs := matchedSigs[sigOrd]
+ 
+-			if _, duplicate := insertedSigs[insertSig]; duplicate {
+-				ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
++			if ev.rangeOptimizations {
++				if !matchedSigsPresent[sigOrd] {
++					enh.firstMatched[sigOrd] = insertSig
++					matchedSigsPresent[sigOrd] = true
++				} else {
++					if enh.firstMatched[sigOrd] == insertSig {
++						ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
++					}
++					if matchedSigs[sigOrd] == nil {
++						matchedSigs[sigOrd] = map[uint64]struct{}{}
++					}
++					if _, duplicate := matchedSigs[sigOrd][insertSig]; duplicate {
++						ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
++					}
++					matchedSigs[sigOrd][insertSig] = struct{}{}
++				}
++			} else {
++				if matchedSigs[sigOrd] == nil {
++					matchedSigs[sigOrd] = map[uint64]struct{}{}
++				}
++				insertedSigs := matchedSigs[sigOrd]
++
++				if _, duplicate := insertedSigs[insertSig]; duplicate {
++					ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
++				}
++				insertedSigs[insertSig] = struct{}{}
+ 			}
+-			insertedSigs[insertSig] = struct{}{}
+ 		}
+ 
+ 		if !keep && !returnBool {
+ 			return
+ 		}
+ 
++		if ev.rangeOptimizations {
++			enh.outHashes = append(enh.outHashes, metricHash)
++		}
+ 		enh.Out = append(enh.Out, Sample{
+ 			Metric:   metric,
+ 			F:        floatValue,
+@@ -3396,7 +3538,11 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 			}
+ 		}
+ 
+-		doBinOp(ls, rs, sigOrd)
++		ordinals := [2]int{}
++		if ev.rangeOptimizations && rightSigsPresent[sigOrd] {
++			ordinals = [2]int{lhsh[i].seriesOrdinal, enh.rightOrdinals[sigOrd]}
++		}
++		doBinOp(ls, rs, sigOrd, ordinals)
+ 	}
+ 
+ 	// For any rhs samples which have not been matched, check if we need to
+@@ -3406,7 +3552,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 			sigOrd := rhsh[i].sigOrdinal
+ 
+ 			if (matching.Card == parser.CardOneToOne && matchedSigsPresent[sigOrd]) ||
+-				(matching.Card != parser.CardOneToOne && len(matchedSigs[sigOrd]) > 0) {
++				(matching.Card != parser.CardOneToOne && (len(matchedSigs[sigOrd]) > 0 || ev.rangeOptimizations && matchedSigsPresent[sigOrd])) {
+ 				continue // Already matched.
+ 			}
+ 			if duplicates != nil {
+@@ -3417,7 +3563,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
+ 				F:      *fill,
+ 			}
+ 
+-			doBinOp(ls, rs, sigOrd)
++			doBinOp(ls, rs, sigOrd, [2]int{})
+ 		}
+ 	}
+ 
+@@ -3443,6 +3589,12 @@ func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.V
+ 	}
+ 	str := string(enh.lblResultBuf)
+ 
++	ret := computeResultMetric(lhs, rhs, op, matching, dropMetricName, enh)
++	enh.resultMetric[str] = ret
++	return ret
++}
++
++func computeResultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.VectorMatching, dropMetricName bool, enh *EvalNodeHelper) labels.Labels {
+ 	enh.resetBuilder(lhs)
+ 	if dropMetricName || changesMetricSchema(op) {
+ 		// Setting empty Metadata causes the deletion of those if they exists.
+@@ -3466,7 +3618,6 @@ func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.V
+ 	}
+ 
+ 	ret := enh.lb.Labels()
+-	enh.resultMetric[str] = ret
+ 	return ret
+ }
+ 
+diff --git a/vendor/github.com/prometheus/prometheus/promql/parallel.go b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+new file mode 100644
+index 00000000..bb2a1d09
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/parallel.go
+@@ -0,0 +1,286 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package promql
++
++import (
++	"context"
++	"math"
++	"runtime"
++	"sync"
++
++	"github.com/prometheus/prometheus/promql/parser"
++	"github.com/prometheus/prometheus/storage"
++	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/kahansum"
++	"github.com/prometheus/prometheus/util/stats"
++)
++
++func (ng *Engine) parallelMinSteps() int {
++	if ng.rangeParallelMinSteps > 0 {
++		return max(2, ng.rangeParallelMinSteps)
++	}
++	return 64
++}
++
++// evalParallel partitions evaluation times, never series or partial sums. Each
++// worker owns its expression, evaluator and iterators. Selector data is fetched
++// once on the original grid and shared read-only. Unsupported expressions and
++// evaluation failures use the original evaluator over the already fetched data.
++func (ng *Engine) evalParallel(ctx context.Context, q *query, s *parser.EvalStmt, querier storage.Querier) (parser.Value, annotations.Annotations, bool) {
++	eligible := !q.sampleStats.EnablePerStepStats
++	var selectors []*parser.VectorSelector
++	parser.Inspect(s.Expr, func(n parser.Node, _ []parser.Node) error {
++		switch e := n.(type) {
++		case *parser.SubqueryExpr, *parser.StepInvariantExpr:
++			eligible = false
++		case *parser.VectorSelector:
++			selectors = append(selectors, e)
++			if e.Timestamp != nil || e.OriginalOffset < 0 {
++				eligible = false
++			}
++		case *parser.AggregateExpr:
++			switch e.Op {
++			case parser.SUM, parser.MIN, parser.MAX, parser.COUNT, parser.GROUP:
++			default:
++				eligible = false
++			}
++		case *parser.Call:
++			switch e.Func.Name {
++			case "rate", "increase", "delta", "irate", "idelta", "abs", "ceil", "floor", "sqrt", "exp", "ln", "log2", "log10", "clamp", "clamp_min", "clamp_max":
++			default:
++				eligible = false
++			}
++		}
++		return nil
++	})
++	if !eligible || len(selectors) == 0 {
++		return nil, nil, false
++	}
++	var warnings annotations.Annotations
++	count := 0
++	for _, vs := range selectors {
++		ws, err := checkAndExpandSeriesSet(ctx, vs)
++		warnings.Merge(ws)
++		if err != nil {
++			// Keep the failure visible to the serial evaluator, which supplies its
++			// usual storage error wrapping and evaluation order.
++			vs.Series = nil
++			vs.UnexpandedSeriesSet = storage.ErrSeriesSet(err)
++			return nil, warnings, false
++		}
++		if vs.Series == nil {
++			vs.Series = []storage.Series{}
++		}
++		for _, series := range vs.Series {
++			safe, ok := series.(interface{ ConcurrentIterators() bool })
++			if !ok || !safe.ConcurrentIterators() {
++				return nil, warnings, false
++			}
++		}
++		count += len(vs.Series)
++	}
++	startTime, endTime, interval := timeMilliseconds(s.Start), timeMilliseconds(s.End), durationMilliseconds(s.Interval)
++	steps := int((endTime-startTime)/interval) + 1
++	minimum := ng.rangeParallelMinSamples
++	if minimum == 0 {
++		minimum = 1_000_000
++	}
++	workers := min(ng.rangeParallelism, runtime.GOMAXPROCS(0), steps/max(1, ng.parallelMinSteps()/4))
++	if workers < 2 || count == 0 || int64(count)*int64(steps) < int64(minimum) {
++		return nil, warnings, false
++	}
++	type part struct {
++		expr     parser.Expr
++		matrix   Matrix
++		warnings annotations.Annotations
++		err      error
++		samples  *stats.QuerySamples
++	}
++	parts := make([]part, workers)
++	for i := range parts {
++		expr, err := ng.parser.ParseExpr(q.q)
++		if err != nil {
++			return nil, warnings, false
++		}
++		expr, err = PreprocessExpr(expr, s.Start, s.End, s.Interval)
++		if err != nil {
++			return nil, warnings, false
++		}
++		j := 0
++		parser.Inspect(expr, func(n parser.Node, _ []parser.Node) error {
++			if vs, ok := n.(*parser.VectorSelector); ok {
++				vs.Series = selectors[j].Series
++				j++
++			}
++			return nil
++		})
++		parts[i].expr = expr
++	}
++	var wg sync.WaitGroup
++	for i := range parts {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			p := &parts[i]
++			first, last := steps*i/workers, steps*(i+1)/workers-1
++			start := startTime + int64(first)*interval
++			end := startTime + int64(last)*interval
++			setOffsetForAtModifier(start, p.expr)
++			p.samples = stats.NewQuerySamples(false)
++			p.samples.InitStepTracking(start, end, interval)
++			ev := &evaluator{
++				rangeOptimizations:       true,
++				startTimestamp:           start,
++				endTimestamp:             end,
++				interval:                 interval,
++				maxSamples:               ng.maxSamplesPerQuery,
++				logger:                   ng.logger,
++				lookbackDelta:            s.LookbackDelta,
++				samplesStats:             p.samples,
++				noStepSubqueryIntervalFn: ng.noStepSubqueryIntervalFn,
++				enableDelayedNameRemoval: ng.enableDelayedNameRemoval,
++				enableTypeAndUnitLabels:  ng.enableTypeAndUnitLabels,
++				useStartTimestamps:       ng.useStartTimestamps,
++				querier:                  querier,
++			}
++			val, ws, err := ev.Eval(ctx, p.expr)
++			p.err, p.warnings = err, ws
++			if err == nil {
++				p.matrix = val.(Matrix)
++			}
++		}(i)
++	}
++	wg.Wait()
++	// Summing worker peaks bounds the original evaluator's peak. Retry serially
++	// if this bound crosses the unchanged sample limit, or any worker failed.
++	peak := 0
++	failed := ctx.Err() != nil
++	for i := range parts {
++		peak += parts[i].samples.PeakSamples
++		failed = failed || parts[i].err != nil
++	}
++	if peak > ng.maxSamplesPerQuery {
++		failed = true
++	}
++	if failed {
++		for _, p := range parts {
++			for _, series := range p.matrix {
++				putFPointSlice(series.Floats)
++				putHPointSlice(series.Histograms)
++			}
++		}
++		return nil, warnings, false
++	}
++	var out Matrix
++	byLabels := map[string]int{}
++	for _, p := range parts {
++		warnings.Merge(p.warnings)
++		q.sampleStats.TotalSamples += p.samples.TotalSamples
++		q.sampleStats.SamplesRead += p.samples.SamplesRead
++		for _, series := range p.matrix {
++			key := string(series.Metric.Bytes(nil))
++			idx, ok := byLabels[key]
++			if !ok {
++				idx = len(out)
++				byLabels[key] = idx
++				out = append(out, Series{Metric: series.Metric, DropName: series.DropName})
++			}
++			out[idx].Floats = append(out[idx].Floats, series.Floats...)
++			out[idx].Histograms = append(out[idx].Histograms, series.Histograms...)
++			putFPointSlice(series.Floats)
++			putHPointSlice(series.Histograms)
++		}
++	}
++	q.rangeShards = workers
++	q.sampleStats.UpdatePeak(peak)
++	return out, warnings, true
++}
++
++// rangeAggregationFloat visits each group's series in their original order,
++// accumulating all its timestamps while the points are hot. The summation order
++// and compensation at every timestamp match aggregation; no partial sums merge.
++func (ev *evaluator) rangeAggregationFloat(ctx context.Context, op parser.ItemType, input, output Matrix, seriesToResult []int) bool {
++	switch op {
++	case parser.SUM, parser.MIN, parser.MAX, parser.COUNT, parser.GROUP:
++	default:
++		return false
++	}
++	for _, s := range input {
++		if len(s.Histograms) > 0 {
++			return false
++		}
++	}
++	steps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
++	groups := make([][]int, len(output))
++	for i, g := range seriesToResult {
++		groups[g] = append(groups[g], i)
++	}
++	type accumulator struct {
++		value, correction float64
++		seen, dropName    bool
++	}
++	values := make([]accumulator, steps)
++	for g, indices := range groups {
++		if err := contextDone(ctx, "expression evaluation"); err != nil {
++			ev.error(err)
++		}
++		clear(values)
++		for j, i := range indices {
++			if j%256 == 0 {
++				if err := contextDone(ctx, "expression evaluation"); err != nil {
++					ev.error(err)
++				}
++			}
++			s := &input[i]
++			for _, p := range s.Floats {
++				index := int((p.T - ev.startTimestamp) / ev.interval)
++				a := &values[index]
++				if !a.seen {
++					*a = accumulator{value: p.F, seen: true, dropName: s.DropName}
++					if op == parser.COUNT || op == parser.GROUP {
++						a.value = 1
++					}
++					continue
++				}
++				a.dropName = a.dropName || s.DropName
++				switch op {
++				case parser.SUM:
++					a.value, a.correction = kahansum.Inc(p.F, a.value, a.correction)
++				case parser.COUNT:
++					a.value++
++				case parser.MIN:
++					if a.value > p.F || math.IsNaN(a.value) {
++						a.value = p.F
++					}
++				case parser.MAX:
++					if a.value < p.F || math.IsNaN(a.value) {
++						a.value = p.F
++					}
++				}
++			}
++		}
++		for i, a := range values {
++			if !a.seen {
++				continue
++			}
++			v := a.value
++			if op == parser.SUM {
++				v += a.correction
++			}
++			addToSeries(&output[g], ev.startTimestamp+int64(i)*ev.interval, v, nil, steps)
++			output[g].DropName = a.dropName
++		}
++	}
++	return true
++}

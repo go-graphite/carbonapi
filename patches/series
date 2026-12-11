@@ -1,0 +1,8 @@
+gorilla-handlers-compress-pool.patch
+prometheus-parser-functions.patch
+prometheus-prompb-signed-zero.patch
+prometheus-promql-used-duplicates.patch
+prometheus-range-parallel.patch
+prometheus-select-grid.patch
+prometheus-select-windows.patch
+prometheus-mqe-parity.patch

@@ -189,6 +189,8 @@ type QueryOpts interface {
 
 // query implements the Query interface.
 type query struct {
+	rangeShards int
+
 	// Underlying data provider.
 	queryable storage.Queryable
 	// The original query string.
@@ -209,6 +211,9 @@ type query struct {
 }
 
 type QueryOrigin struct{}
+
+// RangeShards reports time slices used by an opt-in parallel evaluation.
+func (q *query) RangeShards() int { return q.rangeShards }
 
 // Statement implements the Query interface.
 // Calling this after Exec may result in panic,
@@ -298,6 +303,14 @@ type QueryTracker interface {
 
 // EngineOpts contains configuration options used when creating a new Engine.
 type EngineOpts struct {
+	// RangeParallelism enables bounded parallel evaluation of independent time slices.
+	// Zero preserves the upstream evaluator.
+	RangeParallelism int
+	// Minimum estimated selected-series × steps; zero uses 1,000,000.
+	RangeParallelMinSamples int
+	// Minimum evaluation steps; zero uses 64.
+	RangeParallelMinSteps int
+
 	Logger             *slog.Logger
 	Reg                prometheus.Registerer
 	MaxSamples         int
@@ -347,6 +360,10 @@ type EngineOpts struct {
 // Engine handles the lifetime of queries from beginning to end.
 // It is connected to a querier.
 type Engine struct {
+	rangeParallelism        int
+	rangeParallelMinSamples int
+	rangeParallelMinSteps   int
+
 	logger                   *slog.Logger
 	metrics                  *engineMetrics
 	timeout                  time.Duration
@@ -500,6 +517,9 @@ func NewEngine(opts EngineOpts) *Engine {
 		enableTypeAndUnitLabels:  opts.EnableTypeAndUnitLabels,
 		useStartTimestamps:       opts.UseStartTimestamps,
 		parser:                   opts.Parser,
+		rangeParallelism:         opts.RangeParallelism,
+		rangeParallelMinSamples:  opts.RangeParallelMinSamples,
+		rangeParallelMinSteps:    opts.RangeParallelMinSteps,
 	}
 }
 
@@ -865,6 +885,18 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 	}
 
 	// Range evaluation.
+	var preparedWarnings annotations.Annotations
+	if ng.rangeParallelism > 1 && durationMilliseconds(s.Interval) > 0 && (timeMilliseconds(s.End)-timeMilliseconds(s.Start))/durationMilliseconds(s.Interval)+1 >= int64(ng.parallelMinSteps()) {
+		val, ws, used := ng.evalParallel(ctxInnerEval, query, s, querier)
+		preparedWarnings = ws
+		if used {
+			evalSpanTimer.Finish()
+			mat := val.(Matrix)
+			query.matrix = mat
+			ng.sortMatrixResult(ctx, query, mat)
+			return mat, ws, nil
+		}
+	}
 	evaluator := &evaluator{
 		startTimestamp:           timeMilliseconds(s.Start),
 		endTimestamp:             timeMilliseconds(s.End),
@@ -881,6 +913,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 	}
 	query.sampleStats.InitStepTracking(evaluator.startTimestamp, evaluator.endTimestamp, evaluator.interval)
 	val, warnings, err := evaluator.Eval(ctxInnerEval, s.Expr)
+	warnings.Merge(preparedWarnings)
 
 	evalSpanTimer.Finish()
 
@@ -1063,14 +1096,62 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 				Range: durationMilliseconds(evalRange),
 				Func:  extractFuncFromPath(path),
 			}
+			if !n.Smoothed && !n.Anchored {
+				hints.EvalStart, hints.EvalEnd, hints.EvalStep = ng.selectorEvaluationGrid(s, n, path)
+				hints.LookbackDelta = durationMilliseconds(s.LookbackDelta)
+				hints.SelectWindows = hints.EvalStart <= hints.EvalEnd && hints.EvalStart >= start && hints.EvalEnd <= end
+				hints.SelectLatest = evalRange == 0 && hints.SelectWindows
+			}
 			evalRange = 0
 			hints.By, hints.Grouping = extractGroupsFromPath(path)
-			n.UnexpandedSeriesSet = querier.Select(ctx, false, hints, n.LabelMatchers...)
+			n.UnexpandedSeriesSet = querier.Select(ctx, true, hints, n.LabelMatchers...)
 		case *parser.MatrixSelector:
 			evalRange = n.Range
 		}
 		return nil
 	})
+}
+
+// selectorEvaluationGrid exposes the actual selector times rather than inferring
+// them from the fetch bounds. Subqueries align independently to their own step;
+// @ fixes evaluation time and each original offset shifts that time once.
+// go-graphite extension: patches/prometheus-select-grid.patch.
+func (ng *Engine) selectorEvaluationGrid(s *parser.EvalStmt, n *parser.VectorSelector, path []parser.Node) (int64, int64, int64) {
+	start, end, step := timestamp.FromTime(s.Start), timestamp.FromTime(s.End), durationMilliseconds(s.Interval)
+	for _, node := range path {
+		subq, ok := node.(*parser.SubqueryExpr)
+		if !ok {
+			continue
+		}
+		if step > 0 && end >= start {
+			end = start + (end-start)/step*step
+		}
+		offset := durationMilliseconds(subq.OriginalOffset)
+		if subq.Timestamp != nil {
+			start, end = *subq.Timestamp, *subq.Timestamp
+		}
+		end -= offset
+		lower := start - offset - durationMilliseconds(subq.Range)
+		step = durationMilliseconds(subq.Step)
+		if step == 0 {
+			step = ng.noStepSubqueryIntervalFn(durationMilliseconds(subq.Range))
+		}
+		start = step * (lower / step)
+		if start <= lower {
+			start += step
+		}
+		if end < start {
+			return start, end, step
+		}
+	}
+	if step > 0 && end >= start {
+		end = start + (end-start)/step*step
+	}
+	if n.Timestamp != nil {
+		start, end, step = *n.Timestamp, *n.Timestamp, 0
+	}
+	offset := durationMilliseconds(n.OriginalOffset)
+	return start - offset, end - offset, step
 }
 
 // extractFuncFromPath walks up the path and searches for the first instance of
@@ -1129,6 +1210,12 @@ func checkAndExpandSeriesSet(ctx context.Context, expr parser.Expr) (annotations
 }
 
 func expandSeriesSet(ctx context.Context, it storage.SeriesSet) (res []storage.Series, ws annotations.Annotations, err error) {
+	// Native readers can transfer an already validated, sorted header slice.
+	if bulk, ok := it.(interface {
+		ExpandSeriesSet(context.Context) ([]storage.Series, annotations.Annotations, error)
+	}); ok {
+		return bulk.ExpandSeriesSet(ctx)
+	}
 	for it.Next() {
 		select {
 		case <-ctx.Done():
@@ -1165,6 +1252,7 @@ type evaluator struct {
 	enableDelayedNameRemoval bool
 	enableTypeAndUnitLabels  bool
 	useStartTimestamps       bool
+	rangeOptimizations       bool
 	querier                  storage.Querier
 }
 
@@ -1221,7 +1309,13 @@ type EvalSeriesHelper struct {
 	// metric{job="a", instance="1", other="x"} -> sigOrdinal 0
 	// metric{job="a", instance="1", other="y"} -> sigOrdinal 0
 	// metric{job="a", instance="2", other="x"} -> sigOrdinal 1
-	sigOrdinal int
+	sigOrdinal    int
+	seriesOrdinal int
+}
+
+type cachedResultMetric struct {
+	metric labels.Labels
+	hash   uint64
 }
 
 // EvalNodeHelper stores extra information and caches for evaluating a single node across steps.
@@ -1249,7 +1343,11 @@ type EvalNodeHelper struct {
 	matchedSigs        []map[uint64]struct{}
 	matchedSigsPresent []bool
 	resultMetric       map[string]labels.Labels
+	resultByOrdinal    map[[2]int]cachedResultMetric
+	rightOrdinals      []int
 	numSigs            int
+	outHashes          []uint64
+	firstMatched       []uint64
 
 	// For info series matching.
 	rightStrSigs map[string]Sample
@@ -1446,7 +1544,13 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		Series
 		ts int64
 	}
-	seriess := make(map[uint64]seriesAndTimestamp, biggestLen) // Output series by series hash.
+	var seriess map[uint64]seriesAndTimestamp
+	var seriesPointers map[uint64]*seriesAndTimestamp
+	if ev.rangeOptimizations {
+		seriesPointers = make(map[uint64]*seriesAndTimestamp, biggestLen)
+	} else {
+		seriess = make(map[uint64]seriesAndTimestamp, biggestLen)
+	}
 	tempNumSamples := ev.currentSamples
 
 	var (
@@ -1487,12 +1591,12 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 				strSig := sigf(series.Metric)
 
 				if sigOrd, ok := signatureToOrdinal[strSig]; ok {
-					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd}
+					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd, seriesOrdinal: si + 1}
 					continue
 				}
 
 				signatureToOrdinal[strSig] = enh.numSigs
-				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs}
+				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs, seriesOrdinal: si + 1}
 				enh.numSigs++
 			}
 		}
@@ -1554,19 +1658,39 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 
 		// Add samples in output vector to output series.
-		for _, sample := range result {
-			h := sample.Metric.Hash()
-			ss, ok := seriess[h]
+		for i, sample := range result {
+			if !ev.rangeOptimizations {
+				h := sample.Metric.Hash()
+				ss, ok := seriess[h]
+				if ok {
+					if ss.ts == ts {
+						ev.errorf("vector cannot contain metrics with the same labelset")
+					}
+					ss.ts = ts
+				} else {
+					ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+				}
+				addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
+				seriess[h] = ss
+				continue
+			}
+			var h uint64
+			if len(enh.outHashes) == len(result) {
+				h = enh.outHashes[i]
+			} else {
+				h = sample.Metric.Hash()
+			}
+			ss, ok := seriesPointers[h]
 			if ok {
-				if ss.ts == ts { // If we've seen this output series before at this timestamp, it's a duplicate.
+				if ss.ts == ts {
 					ev.errorf("vector cannot contain metrics with the same labelset")
 				}
 				ss.ts = ts
 			} else {
-				ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+				ss = &seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+				seriesPointers[h] = ss
 			}
 			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
-			seriess[h] = ss
 		}
 	}
 
@@ -1578,8 +1702,11 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 	}
 	// Assemble the output matrix. By the time we get here we know we don't have too many samples.
-	mat := make(Matrix, 0, len(seriess))
+	mat := make(Matrix, 0, len(seriess)+len(seriesPointers))
 	for _, ss := range seriess {
+		mat = append(mat, ss.Series)
+	}
+	for _, ss := range seriesPointers {
 		mat = append(mat, ss.Series)
 	}
 	ev.currentSamples = originalNumSamples + mat.TotalSamples()
@@ -1609,7 +1736,9 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 	var result Matrix
 
 	groupCount := 0
-	for si, series := range inputMatrix {
+	// MQE emits a group after its last contributing input series.
+	for si := len(inputMatrix) - 1; si >= 0; si-- {
+		series := inputMatrix[si]
 		var groupingKey uint64
 		groupingKey, buf = generateGroupingKey(series.Metric, sortedGrouping, aggExpr.Without, buf)
 		index, ok := groupToResultIndex[groupingKey]
@@ -1624,6 +1753,20 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 			groupCount++
 		}
 		seriesToResult[si] = index
+	}
+	slices.Reverse(result)
+	for i := range seriesToResult {
+		seriesToResult[i] = groupCount - 1 - seriesToResult[i]
+	}
+	if ev.rangeOptimizations && ev.rangeAggregationFloat(ctx, aggExpr.Op, inputMatrix, result, seriesToResult) {
+		dst := 0
+		for _, series := range result {
+			if len(series.Floats) > 0 {
+				result[dst] = series
+				dst++
+			}
+		}
+		return result[:dst], annos
 	}
 	groups := make([]groupedAggregation, groupCount)
 
@@ -1708,8 +1851,21 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 	switch aggExpr.Op {
 	case parser.TOPK, parser.BOTTOMK, parser.LIMITK, parser.LIMIT_RATIO:
 		result = make(Matrix, 0, len(seriess))
-		for _, ss := range seriess {
-			result = append(result, ss)
+		if aggExpr.Op == parser.TOPK || aggExpr.Op == parser.BOTTOMK {
+			order := make([]int, len(inputMatrix))
+			for i := range order {
+				order[i] = i
+			}
+			slices.SortStableFunc(order, func(a, b int) int { return seriesToResult[a] - seriesToResult[b] })
+			for _, i := range order {
+				if series, ok := seriess[inputMatrix[i].Metric.Hash()]; ok {
+					result = append(result, series)
+				}
+			}
+		} else {
+			for _, ss := range seriess {
+				result = append(result, ss)
+			}
 		}
 	default:
 		// Remove empty result rows.
@@ -3208,26 +3364,45 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 	// All samples from the rhs by their join signature ordinal.
 	rightSigs := enh.resetRightSigs()
 	rightSigsPresent := enh.resetSigsPresent()
+	if ev.rangeOptimizations && len(enh.rightOrdinals) == 0 {
+		enh.rightOrdinals = make([]int, enh.numSigs)
+	}
 
 	// Add all rhs samples to a map so we can easily find matches later.
+	// The rhs is guaranteed to be the 'one' side. Several samples with the same
+	// signature make the matching many-to-many, but that is an error only when
+	// the group is actually used at this step, as in Mimir's query engine:
+	// duplicates nothing on the 'many' side matches are ignored. (go-graphite
+	// patch: patches/prometheus-promql-used-duplicates.patch)
+	var duplicates map[int][2]Sample
 	for i, rs := range rhs {
 		sigOrd := rhsh[i].sigOrdinal
-		// The rhs is guaranteed to be the 'one' side. Having multiple samples
-		// with the same signature means that the matching is many-to-many.
 		if rightSigsPresent[sigOrd] {
-			duplSample := rightSigs[sigOrd]
-			// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
-			oneSide := "right"
-			if matching.Card == parser.CardOneToMany {
-				oneSide = "left"
+			if duplicates == nil {
+				duplicates = make(map[int][2]Sample)
 			}
-			matchedLabels := rs.Metric.MatchLabels(matching.On, matching.MatchingLabels...)
-			// Many-to-many matching not allowed.
-			ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
-				";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, rs.Metric.String(), duplSample.Metric.String())
+			if _, ok := duplicates[sigOrd]; !ok {
+				duplicates[sigOrd] = [2]Sample{rs, rightSigs[sigOrd]}
+			}
+			continue
 		}
 		rightSigs[sigOrd] = rs
+		if ev.rangeOptimizations {
+			enh.rightOrdinals[sigOrd] = rhsh[i].seriesOrdinal
+		}
 		rightSigsPresent[sigOrd] = true
+	}
+	duplicateError := func(sigOrd int) {
+		pair, ok := duplicates[sigOrd]
+		if !ok {
+			return
+		}
+		// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
+		oneSide := "right"
+		if matching.Card == parser.CardOneToMany {
+			oneSide = "left"
+		}
+		ev.mqeDuplicateError(op, matching, returnBool, enh.Ts, oneSide, pair[1], pair[0])
 	}
 
 	var (
@@ -3242,11 +3417,32 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 		matchedSigsPresent = enh.resetMatchedSigsPresent()
 	} else {
 		matchedSigs = enh.resetMatchedSigs()
+		if ev.rangeOptimizations {
+			matchedSigsPresent = enh.resetMatchedSigsPresent()
+			if enh.firstMatched == nil {
+				enh.firstMatched = make([]uint64, enh.numSigs)
+			}
+		}
+	}
+
+	if matching.Card == parser.CardOneToOne {
+		leftSigs := make(map[int]Sample, len(lhs))
+		for i, sample := range lhs {
+			sig := lhsh[i].sigOrdinal
+			if !rightSigsPresent[sig] {
+				continue
+			}
+			if first, ok := leftSigs[sig]; ok {
+				ev.mqeDuplicateError(op, matching, returnBool, enh.Ts, "left", first, sample)
+			}
+			leftSigs[sig] = sample
+		}
 	}
 
 	var lastErr error
+	enh.outHashes = enh.outHashes[:0]
 
-	doBinOp := func(ls, rs Sample, sigOrd int) {
+	doBinOp := func(ls, rs Sample, sigOrd int, ordinals [2]int) {
 		// Account for potentially swapped sidedness.
 		fl, fr := ls.F, rs.F
 		hl, hr := ls.H, rs.H
@@ -3272,7 +3468,27 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 		}
 
 		dropMetricName := !ev.enableDelayedNameRemoval && returnBool
-		metric := resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
+		var metric labels.Labels
+		var metricHash uint64
+		if ev.rangeOptimizations && ordinals[0] > 0 && ordinals[1] > 0 {
+			if enh.resultByOrdinal == nil {
+				enh.resultByOrdinal = make(map[[2]int]cachedResultMetric)
+			}
+			var ok bool
+			var cached cachedResultMetric
+			cached, ok = enh.resultByOrdinal[ordinals]
+			metric, metricHash = cached.metric, cached.hash
+			if !ok {
+				metric = computeResultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
+				metricHash = metric.Hash()
+				enh.resultByOrdinal[ordinals] = cachedResultMetric{metric, metricHash}
+			}
+		} else {
+			metric = resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
+			if ev.rangeOptimizations {
+				metricHash = metric.Hash()
+			}
+		}
 
 		if matching.Card == parser.CardOneToOne {
 			if matchedSigsPresent[sigOrd] {
@@ -3283,23 +3499,49 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			// In many-to-one matching the grouping labels have to ensure a unique metric
 			// for the result Vector. Check whether those labels have already been added for
 			// the same matching labels.
-			insertSig := metric.Hash()
-
-			if matchedSigs[sigOrd] == nil {
-				matchedSigs[sigOrd] = map[uint64]struct{}{}
+			var insertSig uint64
+			if ev.rangeOptimizations {
+				insertSig = metricHash
+			} else {
+				insertSig = metric.Hash()
 			}
-			insertedSigs := matchedSigs[sigOrd]
 
-			if _, duplicate := insertedSigs[insertSig]; duplicate {
-				ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
+			if ev.rangeOptimizations {
+				if !matchedSigsPresent[sigOrd] {
+					enh.firstMatched[sigOrd] = insertSig
+					matchedSigsPresent[sigOrd] = true
+				} else {
+					if enh.firstMatched[sigOrd] == insertSig {
+						ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
+					}
+					if matchedSigs[sigOrd] == nil {
+						matchedSigs[sigOrd] = map[uint64]struct{}{}
+					}
+					if _, duplicate := matchedSigs[sigOrd][insertSig]; duplicate {
+						ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
+					}
+					matchedSigs[sigOrd][insertSig] = struct{}{}
+				}
+			} else {
+				if matchedSigs[sigOrd] == nil {
+					matchedSigs[sigOrd] = map[uint64]struct{}{}
+				}
+				insertedSigs := matchedSigs[sigOrd]
+
+				if _, duplicate := insertedSigs[insertSig]; duplicate {
+					ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
+				}
+				insertedSigs[insertSig] = struct{}{}
 			}
-			insertedSigs[insertSig] = struct{}{}
 		}
 
 		if !keep && !returnBool {
 			return
 		}
 
+		if ev.rangeOptimizations {
+			enh.outHashes = append(enh.outHashes, metricHash)
+		}
 		enh.Out = append(enh.Out, Sample{
 			Metric:   metric,
 			F:        floatValue,
@@ -3316,6 +3558,9 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 		var rs Sample
 		if rightSigsPresent[sigOrd] {
 			// Found a match in the rhs.
+			if duplicates != nil {
+				duplicateError(sigOrd)
+			}
 			rs = rightSigs[sigOrd]
 		} else {
 			// Have to fall back to the fill value.
@@ -3329,7 +3574,11 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			}
 		}
 
-		doBinOp(ls, rs, sigOrd)
+		ordinals := [2]int{}
+		if ev.rangeOptimizations && rightSigsPresent[sigOrd] {
+			ordinals = [2]int{lhsh[i].seriesOrdinal, enh.rightOrdinals[sigOrd]}
+		}
+		doBinOp(ls, rs, sigOrd, ordinals)
 	}
 
 	// For any rhs samples which have not been matched, check if we need to
@@ -3339,15 +3588,18 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			sigOrd := rhsh[i].sigOrdinal
 
 			if (matching.Card == parser.CardOneToOne && matchedSigsPresent[sigOrd]) ||
-				(matching.Card != parser.CardOneToOne && len(matchedSigs[sigOrd]) > 0) {
+				(matching.Card != parser.CardOneToOne && (len(matchedSigs[sigOrd]) > 0 || ev.rangeOptimizations && matchedSigsPresent[sigOrd])) {
 				continue // Already matched.
+			}
+			if duplicates != nil {
+				duplicateError(sigOrd)
 			}
 			ls := Sample{
 				Metric: rs.Metric.MatchLabels(matching.On, matching.MatchingLabels...),
 				F:      *fill,
 			}
 
-			doBinOp(ls, rs, sigOrd)
+			doBinOp(ls, rs, sigOrd, [2]int{})
 		}
 	}
 
@@ -3373,6 +3625,12 @@ func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.V
 	}
 	str := string(enh.lblResultBuf)
 
+	ret := computeResultMetric(lhs, rhs, op, matching, dropMetricName, enh)
+	enh.resultMetric[str] = ret
+	return ret
+}
+
+func computeResultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.VectorMatching, dropMetricName bool, enh *EvalNodeHelper) labels.Labels {
 	enh.resetBuilder(lhs)
 	if dropMetricName || changesMetricSchema(op) {
 		// Setting empty Metadata causes the deletion of those if they exists.
@@ -3396,7 +3654,6 @@ func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.V
 	}
 
 	ret := enh.lb.Labels()
-	enh.resultMetric[str] = ret
 	return ret
 }
 
@@ -4106,12 +4363,12 @@ seriesLoop:
 				// Ignore histogram sample and add info annotation.
 				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("bottomk", e.PosRange))
 			case int64(len(group.heap)) < k:
-				heap.Push((*vectorByReverseValueHeap)(&group.heap), &s)
+				heap.Push(mqeBottomKHeap{&group.heap}, &s)
 			case group.heap[0].F > s.F || (math.IsNaN(group.heap[0].F) && !math.IsNaN(s.F)):
 				// This new element is smaller than the previous biggest element - overwrite that.
 				group.heap[0] = s
 				if k > 1 {
-					heap.Fix((*vectorByReverseValueHeap)(&group.heap), 0) // Maintain the heap invariant.
+					heap.Fix(mqeBottomKHeap{&group.heap}, 0) // Maintain the heap invariant.
 				}
 			}
 
@@ -4175,22 +4432,32 @@ seriesLoop:
 			continue
 		}
 		switch op {
-		case parser.TOPK:
-			// The heap keeps the lowest value on top, so reverse it.
-			if len(aggr.heap) > 1 {
-				sort.Sort(sort.Reverse(aggr.heap))
+		case parser.TOPK, parser.BOTTOMK:
+			ordered := make(Vector, len(aggr.heap))
+			nanCount := 0
+			for _, sample := range aggr.heap {
+				if math.IsNaN(sample.F) {
+					nanCount++
+				}
 			}
-			for _, v := range aggr.heap {
-				add(v.Metric, v.F, v.H, v.DropName)
+			idx := len(ordered) - nanCount - 1
+			for len(aggr.heap) > 0 {
+				var sample Sample
+				if op == parser.TOPK {
+					sample = heap.Pop(&aggr.heap).(Sample)
+				} else {
+					sample = heap.Pop(mqeBottomKHeap{&aggr.heap}).(Sample)
+				}
+				if math.IsNaN(sample.F) {
+					ordered[len(ordered)-nanCount] = sample
+					nanCount--
+				} else {
+					ordered[idx] = sample
+					idx--
+				}
 			}
-
-		case parser.BOTTOMK:
-			// The heap keeps the highest value on top, so reverse it.
-			if len(aggr.heap) > 1 {
-				sort.Sort(sort.Reverse((*vectorByReverseValueHeap)(&aggr.heap)))
-			}
-			for _, v := range aggr.heap {
-				add(v.Metric, v.F, v.H, v.DropName)
+			for _, sample := range ordered {
+				add(sample.Metric, sample.F, sample.H, sample.DropName)
 			}
 
 		case parser.LIMITK, parser.LIMIT_RATIO:
@@ -4902,4 +5169,28 @@ func extendFloats(floats []FPoint, mint, maxt int64, smoothed bool) []FPoint {
 	out = append(out, FPoint{T: maxt, F: right})
 
 	return out
+}
+
+// mqeBottomKHeap follows MQE 3.0.1's bottomKLess, including NaN handling.
+type mqeBottomKHeap struct{ *vectorByValueHeap }
+
+func (h mqeBottomKHeap) Less(i, j int) bool {
+	a, b := (*h.vectorByValueHeap)[i].F, (*h.vectorByValueHeap)[j].F
+	if math.IsNaN(a) {
+		return false
+	}
+	if math.IsNaN(b) {
+		return true
+	}
+	return a > b
+}
+
+func (ev *evaluator) mqeDuplicateError(op parser.ItemType, matching *parser.VectorMatching, returnBool bool, ts int64, side string, first, second Sample) {
+	group := first.Metric
+	if (changesMetricSchema(op)) || returnBool {
+		group = group.DropMetricName()
+	}
+	group = group.MatchLabels(matching.On, matching.MatchingLabels...)
+	ev.errorf("found duplicate series for the match group %s on the %s side of the operation at timestamp %s: %s and %s",
+		group.String(), side, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), first.Metric.String(), second.Metric.String())
 }
