@@ -15,12 +15,8 @@ EXPECTED_LISTENERS=(
 	"[::1]:8084"
 )
 
-trap "cleanup" SIGINT SIGTERM EXIT INT QUIT TERM EXIT
-echo "carbonapi -config \"${TEST_DIR}/${TEST_NAME/.sh/.yaml}\" &"
-./carbonapi -config "${TEST_DIR}/${TEST_NAME/.sh/.yaml}" &
-sleep 2
-
-LISTENERS=$(get_listeners "carbonapi")
+start_carbonapi "${TEST_DIR}/${TEST_NAME/.sh/.yaml}"
+LISTENERS=$(wait_for_listeners "$carbonapi_pid" "${EXPECTED_LISTENERS[@]}")
 
 set +e
 
@@ -45,8 +41,6 @@ if [[ ${cnt} -ne ${#EXPECTED_LISTENERS[@]} ]]; then
 	STATUS=1
 fi
 
-kill %1
-wait
 
 if [[ ${STATUS} -eq 0 ]]; then
 	echo "${TEST_NAME} OK"

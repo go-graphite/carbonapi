@@ -15,7 +15,6 @@ fi
 CURL_SSL=$(curl --version | grep -E -o "[^ ]+SSL" | head -n 1)
 if [[ "${CURL_SSL}" == "LibreSSL" ]]; then
   echo "CURL with LibreSSL is known to fail with ed25519 curves required for tls 1.3, so mTLS test WILL fail"
-  sleep 1
 fi
 
 set -e
@@ -31,12 +30,8 @@ EXPECTED_LISTENERS=(
 	"127.0.0.1:8082"
 )
 
-trap "cleanup" SIGINT SIGTERM EXIT INT QUIT TERM EXIT
-echo "carbonapi -config \"${TEST_DIR}/${TEST_NAME/.sh/.yaml}\" &"
-./carbonapi -config "${TEST_DIR}/${TEST_NAME/.sh/.yaml}" &
-sleep 2
-
-LISTENERS=$(get_listeners "carbonapi")
+start_carbonapi "${TEST_DIR}/${TEST_NAME/.sh/.yaml}"
+LISTENERS=$(wait_for_listeners "$carbonapi_pid" "${EXPECTED_LISTENERS[@]}")
 
 set +e
 
@@ -63,8 +58,6 @@ fi
 
 if [[ ${STATUS} -ne 0 ]]; then
 	echo "${TEST_NAME} FAIL"
-	kill %1
-	wait
 	exit ${STATUS}
 fi
 
@@ -75,8 +68,6 @@ if [[ ${CURL_STATUS} -eq 0 ]]; then
 	echo "${OUT}"
 	echo "${TEST_NAME} FAIL"
 	STATUS=1
-	kill %1
-	wait
 	exit ${STATUS}
 fi
 
@@ -107,8 +98,6 @@ if [[ ${CURL_STATUS} -ne 0 ]]; then
 	echo "${OUT}"
 	echo "${TEST_NAME} FAIL"
 	STATUS=1
-	kill %1
-	wait
 	exit ${STATUS}
 fi
 
@@ -133,8 +122,6 @@ for t in ${EXPECTED_CURL_OUTPUT[@]}; do
 done
 IFS="${OLD_IFS}"
 
-kill %1
-wait
 
 if [[ ${STATUS} -eq 0 ]]; then
 	echo "${TEST_NAME} OK"

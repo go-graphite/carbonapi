@@ -9,7 +9,6 @@ test:
               - "-exact-config"
     queries:
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?format=json&target=percentileOfSeries(carbon.api.*.cache_size, 95, false)"
               expectedResponse:

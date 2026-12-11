@@ -9,35 +9,30 @@ test:
               - "-exact-config"
     queries:
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?target=aliasbyNode()"
               expectedResponse:
                   httpCode: 400
                   contentType: "text/plain; charset=utf-8"
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?target=aliasbyNode(a.b.c.d.e)"
               expectedResponse:
                   httpCode: 400
                   contentType: "text/plain; charset=utf-8"
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?target=aliasByNode(a.b.c.d.e, abc)"
               expectedResponse:
                   httpCode: 400
                   contentType: "text/plain; charset=utf-8"
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?target=polyfit(a.b.c.d.e, 2, '12dd')"
               expectedResponse:
                   httpCode: 400
                   contentType: "text/plain; charset=utf-8"
             - endpoint: "http://127.0.0.1:8081"
-              delay: 1
               type: "GET"
               URL: "/render?target=devideSeries(a.b.c.d.e)"
               expectedResponse:

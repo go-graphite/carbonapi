@@ -22,8 +22,8 @@ pidFile: ""
 upstreams:
     buckets: 10
     timeouts:
-        find: "2s"
-        render: "5s"
+        find: "500ms"
+        render: "500ms"
         connect: "200ms"
     concurrencyLimitPerServer: 0
     keepAliveInterval: "30s"
@@ -42,7 +42,7 @@ upstreams:
             maxIdleConnsPerHost: 1000
             timeouts:
                 find: "3s"
-                render: "5s"
+                render: "500ms"
                 connect: "200ms"
             servers:
                 - "http://127.0.0.1:9070"

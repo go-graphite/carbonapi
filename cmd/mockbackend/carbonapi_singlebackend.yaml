@@ -22,7 +22,7 @@ pidFile: ""
 upstreams:
     buckets: 10
     timeouts:
-        find: "2s"
+        find: "500ms"
         render: "10s"
         connect: "200ms"
     concurrencyLimitPerServer: 0
