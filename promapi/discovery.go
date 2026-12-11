@@ -254,7 +254,7 @@ func (a *API) writeSeries(w http.ResponseWriter, ctx context.Context, q discover
 				if len(in.Samples) != 0 {
 					return errors.New("select backend returned samples for series discovery")
 				}
-				ls, err := selectLabels(in.Labels)
+				ls, err := selectRowLabels(in, selectLabels)
 				if err != nil {
 					return err
 				}

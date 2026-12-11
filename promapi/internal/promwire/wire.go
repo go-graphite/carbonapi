@@ -11,7 +11,9 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
+	"github.com/prometheus/prometheus/storage"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -38,6 +40,11 @@ type Series struct {
 	XORChunks    []byte
 	ChunkSamples int
 	RangeOrder   []uint32
+
+	// In-process rows can carry the reader's immutable label set and range
+	// samples. Wire decoding always fills the fields above.
+	LabelSet     labels.Labels
+	RangeSamples storage.Samples
 }
 
 func appendBytes(b []byte, n protowire.Number, p []byte) []byte {

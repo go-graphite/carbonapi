@@ -35,6 +35,13 @@ func selectLabels(in []promwire.Label) (labels.Labels, error) {
 	return checkedSelectLabels(builder.Labels())
 }
 
+func selectRowLabels(row promwire.Series, decode func([]promwire.Label) (labels.Labels, error)) (labels.Labels, error) {
+	if !row.LabelSet.IsEmpty() {
+		return checkedSelectLabels(row.LabelSet)
+	}
+	return decode(row.Labels)
+}
+
 func checkedSelectLabels(ls labels.Labels) (labels.Labels, error) {
 	if _, duplicate := ls.HasDuplicateLabelNames(); duplicate {
 		return labels.EmptyLabels(), errors.New("select backend returned duplicate label names")

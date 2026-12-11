@@ -130,8 +130,20 @@ func (s *pushedRangeSet) ExpandSeriesSet(ctx context.Context) ([]storage.Series,
 
 type rangeResultSeries struct {
 	series
-	order  []uint32
-	points int
+	order        []uint32
+	points       int
+	rangeSamples storage.Samples
+}
+
+func (s *rangeResultSeries) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
+	if s.rangeSamples != nil {
+		if it, ok := reuse.(interface{ Reset(storage.Samples) }); ok {
+			it.Reset(s.rangeSamples)
+			return reuse
+		}
+		return storage.NewListSeriesIterator(s.rangeSamples)
+	}
+	return s.series.Iterator(reuse)
 }
 
 func (s *rangeResultSeries) RangeGroupOrder() ([]uint32, int) { return s.order, s.points }
@@ -236,7 +248,7 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 			}
 		}
 		readRow := func(row promwire.Series) error {
-			ls, err := decodeLabels.decode(row.Labels)
+			ls, err := selectRowLabels(row, decodeLabels.decode)
 			if err != nil {
 				return err
 			}
@@ -245,12 +257,18 @@ func (b backend) selectRange(ctx context.Context, req promwire.SelectRequest, re
 				return errInvalidRangeResult
 			}
 			count := len(row.Samples) + row.ChunkSamples
+			if row.RangeSamples != nil {
+				if !typed || count != 0 || len(row.XORChunks) != 0 {
+					return errInvalidRangeResult
+				}
+				count = row.RangeSamples.Len()
+			}
 			if !validRangeOrder(row.RangeOrder, set.grouped, count, set.source.series) {
 				return errInvalidRangeResult
 			}
 			s := &rangeResultSeries{
 				series: series{labels: ls, samples: row.Samples, xorChunks: row.XORChunks},
-				order:  row.RangeOrder, points: count,
+				order:  row.RangeOrder, points: count, rangeSamples: row.RangeSamples,
 			}
 			it, err = s.validateGrid(req.Range, it)
 			if err != nil {
@@ -317,12 +335,21 @@ func (s *rangeResultSeries) validateGrid(grid promwire.SelectRange, it chunkenc.
 	onGrid := func(t int64) bool {
 		return t >= grid.Start && t <= grid.End && (grid.Step == 0 || (t-grid.Start)%grid.Step == 0)
 	}
-	if s.points > maxPushedRangeSteps {
+	if s.points < 0 || s.points > maxPushedRangeSteps {
 		return it, errInvalidRangeResult
 	}
 	if start, step, _, ok := s.RangeGroupConstantGrid(); ok && grid.Step == step {
 		if !onGrid(start) || uint64(s.points-1) > (uint64(grid.End)-uint64(start))/uint64(step) {
 			return it, errInvalidRangeResult
+		}
+		return it, nil
+	}
+	if s.rangeSamples != nil {
+		for i := 0; i < s.points; i++ {
+			sample := s.rangeSamples.Get(i)
+			if sample.Type() != chunkenc.ValFloat || !onGrid(sample.T()) {
+				return it, errInvalidRangeResult
+			}
 		}
 		return it, nil
 	}

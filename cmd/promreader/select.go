@@ -8,8 +8,10 @@ import (
 
 	"github.com/go-graphite/carbonapi/promapi"
 	"github.com/go-graphite/go-carbon/prom"
-	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/prompb"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 type localSelectTransport struct {
@@ -108,6 +110,10 @@ func (r *localRangeRows) SelectRangeMetadata() promapi.SelectRangeMetadata {
 	}
 }
 
+func (r *localRangeRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
+	return r.readSelectRows(visit, true)
+}
+
 type localRows struct {
 	io.ReadCloser
 	ctx  context.Context
@@ -115,6 +121,10 @@ type localRows struct {
 }
 
 func (r *localRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
+	return r.readSelectRows(visit, false)
+}
+
+func (r *localRows) readSelectRows(visit func(promapi.SelectRow) error, rangeResult bool) error {
 	rows := r.rows
 	r.rows = nil
 	for i, row := range rows {
@@ -123,7 +133,7 @@ func (r *localRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
 		}
 		rows[i] = prom.SelectSeries{}
 		out := promapi.SelectRow{
-			Labels:     make([]promapi.SelectLabel, 0, row.Labels.Len()),
+			LabelSet:   row.Labels,
 			RangeOrder: row.RangeOrder,
 			XORChunks:  row.XORChunks,
 		}
@@ -134,10 +144,9 @@ func (r *localRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
 			}
 			out.ChunkSamples = count
 		}
-		row.Labels.Range(func(label labels.Label) {
-			out.Labels = append(out.Labels, promapi.SelectLabel{Name: label.Name, Value: label.Value})
-		})
-		if len(row.Samples) > 0 {
+		if rangeResult && len(row.Samples) != 0 {
+			out.RangeSamples = localRangeSamples(row.Samples)
+		} else if len(row.Samples) > 0 {
 			out.Samples = make([]promapi.SelectSample, len(row.Samples))
 			for j, sample := range row.Samples {
 				p := &out.Samples[j]
@@ -158,4 +167,54 @@ func (r *localRows) ReadSelectRows(visit func(promapi.SelectRow) error) error {
 		}
 	}
 	return nil
+}
+
+// Each result owns its immutable samples. The frontend keeps the slice after the
+// transport releases the row, and each evaluator creates its own iterator.
+type localRangeSamples []prom.SelectSample
+
+func (s localRangeSamples) Len() int { return len(s) }
+func (s localRangeSamples) Get(i int) chunks.Sample {
+	return (*localRangeSample)(&s[i])
+}
+
+type localRangeSample prom.SelectSample
+
+func (s *localRangeSample) T() int64   { return s.Timestamp }
+func (*localRangeSample) ST() int64    { return 0 }
+func (s *localRangeSample) F() float64 { return s.Value }
+func (s *localRangeSample) H() *histogram.Histogram {
+	if h := s.Histogram; h != nil {
+		return h.Int
+	}
+	return nil
+}
+func (s *localRangeSample) FH() *histogram.FloatHistogram {
+	if h := s.Histogram; h != nil {
+		return h.Float
+	}
+	return nil
+}
+func (s *localRangeSample) Type() chunkenc.ValueType {
+	if s.Histogram == nil {
+		return chunkenc.ValFloat
+	}
+	if s.Histogram.Float != nil {
+		return chunkenc.ValFloatHistogram
+	}
+	return chunkenc.ValHistogram
+}
+func (s *localRangeSample) Copy() chunks.Sample {
+	clone := *s
+	if s.Histogram != nil {
+		h := *s.Histogram
+		if h.Int != nil {
+			h.Int = h.Int.Copy()
+		}
+		if h.Float != nil {
+			h.Float = h.Float.Copy()
+		}
+		clone.Histogram = &h
+	}
+	return &clone
 }
