@@ -11,6 +11,9 @@ import (
 
 // SelectLabel, SelectSample and SelectRow are the inputs the frontend consumes
 // after decoding a Select response. A local transport can supply them directly.
+// It can pass an immutable, sorted LabelSet in place of Labels. Typed range
+// results can also supply immutable RangeSamples in place of Samples or XORChunks.
+// The frontend retains both until evaluation completes.
 type (
 	SelectLabel  = promwire.Label
 	SelectSample = promwire.Sample

@@ -139,7 +139,7 @@ func (q *querier) chunkSelectLabels(ctx context.Context, selector *parser.Vector
 			if len(rows) == maxChunkSelectMetadata {
 				return errors.New("chunk selection metadata exceeded its series budget")
 			}
-			ls, err := selectLabels(in.Labels)
+			ls, err := selectRowLabels(in, selectLabels)
 			if err == nil {
 				rows = append(rows, ls)
 			}

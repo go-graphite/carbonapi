@@ -130,7 +130,7 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			if n == 0 && !pushed && !q.remoteRead && !sourceSeries {
 				return nil
 			}
-			ls, err := decodeLabels(in.Labels)
+			ls, err := selectRowLabels(in, decodeLabels)
 			if err != nil {
 				return err
 			}
