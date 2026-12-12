@@ -369,11 +369,6 @@ func SetUpViper(logger *zap.Logger, configPath *string, exactConfig bool, viperP
 	}
 	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	_ = viper.BindEnv("tz", "carbonapi_tz")
-	viper.SetDefault("prometheus.enabled", false)
-	viper.SetDefault("prometheus.split_queries_by_interval", time.Duration(0))
-	viper.SetDefault("prometheus.max_query_lookback", time.Duration(0))
-	viper.SetDefault("prometheus.max_series_query_limit", 0)
-	viper.SetDefault("prometheus.tenant_federation_max_tenants", 0)
 	viper.SetDefault("listeners", []Listener{})
 	viper.SetDefault("concurency", 20)
 	viper.SetDefault("cache.type", "mem")
@@ -426,10 +421,6 @@ func SetUpViper(logger *zap.Logger, configPath *string, exactConfig bool, viperP
 		logger.Fatal("failed to parse config",
 			zap.Error(err),
 		)
-	}
-
-	if err := Config.Prometheus.Validate(); err != nil {
-		logger.Fatal("invalid Prometheus configuration", zap.Error(err))
 	}
 
 	fconfig.Config.ExtractTagsFromArgs = Config.ExtractTagsFromArgs

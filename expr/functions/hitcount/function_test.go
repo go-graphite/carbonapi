@@ -23,11 +23,11 @@ func init() {
 func TestHitcountEmptyData(t *testing.T) {
 	tests := []th.EvalTestItem{
 		{
-			Target: "hitcount(foo.bar, '1min')",
-			M: map[parser.MetricRequest][]*types.MetricData{
+			"hitcount(foo.bar, '1min')",
+			map[parser.MetricRequest][]*types.MetricData{
 				{Metric: "foo.bar", From: 0, Until: 1}: {},
 			},
-			Want: []*types.MetricData{},
+			[]*types.MetricData{},
 		},
 	}
 

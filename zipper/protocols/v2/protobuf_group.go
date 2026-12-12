@@ -423,6 +423,3 @@ func (c *ClientProtoV2Group) ProbeTLDs(ctx context.Context) ([]string, merry.Err
 
 	return tlds, nil
 }
-
-// PrometheusHTTPClient uses the group's existing dial, TLS and connection settings.
-func (c *ClientProtoV2Group) PrometheusHTTPClient() *http.Client { return c.client }
