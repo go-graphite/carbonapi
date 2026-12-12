@@ -71,21 +71,32 @@ func TestStrictEngineRouteDifferential(t *testing.T) {
 	}{
 		{"direct", "", 0}, {"frontend", "/prometheus", 24 * time.Hour},
 	} {
-		for _, mode := range []string{"prometheus", "strict"} {
+		for _, variant := range []struct {
+			name    string
+			options FrontendOptions
+			passes  int
+		}{
+			{"prometheus", FrontendOptions{Engine: "prometheus"}, 1},
+			{"strict", FrontendOptions{Engine: "strict"}, 1},
+			{"strict-cache", FrontendOptions{Engine: "strict", ParseCache: ParseCacheOptions{MaxEntries: 128, MaxBytes: 1 << 20}}, 2},
+		} {
 			mux := http.NewServeMux()
-			engineRouteAPI(t, strictEngineData(), route.split, mode).RegisterQueries(mux, "")
+			engineRouteAPIWithOptions(t, strictEngineData(), route.split, variant.options).RegisterQueries(mux, "")
 			for _, row := range rows {
-				t.Run(route.name+"/"+mode+"/"+row.Name, func(t *testing.T) {
+				t.Run(route.name+"/"+variant.name+"/"+row.Name, func(t *testing.T) {
 					want, stock := row.Direct, row.StockDirect
 					if route.split != 0 {
 						want, stock = row.Frontend, row.StockFrontend
 					}
-					if mode == "prometheus" && stock != nil {
+					if variant.options.Engine == "prometheus" && stock != nil {
 						want = *stock
 					}
-					got := strictFixtureRequest(route.prefix, row.Endpoint, row.Query).serve(mux)
-					if got.Code != want.Status || got.Body.String() != want.Body {
-						t.Fatalf("got HTTP %d %s, want HTTP %d %s", got.Code, got.Body, want.Status, want.Body)
+					req := strictFixtureRequest(route.prefix, row.Endpoint, row.Query)
+					for pass := range variant.passes {
+						got := req.serve(mux)
+						if got.Code != want.Status || got.Body.String() != want.Body {
+							t.Fatalf("pass %d: got HTTP %d %s, want HTTP %d %s", pass+1, got.Code, got.Body, want.Status, want.Body)
+						}
 					}
 				})
 			}

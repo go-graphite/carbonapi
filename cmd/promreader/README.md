@@ -31,6 +31,11 @@ Set `engine` and `split_queries_by_interval` to the same values as the HTTP
 frontend when switching transports. The example uses strict Mimir compatibility
 with whole-query evaluation for direct querier requests.
 
+Strict `promreader` keeps up to 1,024 parsed expressions with an 8 MiB
+estimated memory budget. Each evaluation gets its own tree. To override
+the budget, set both `prometheus.parse_cache.max_entries` and
+`prometheus.parse_cache.max_bytes`. Set both to zero to disable reuse.
+
 The public client sends `X-Scope-OrgID: example.team`. The optional `prefix`
 applies to the Prometheus routes and to `GET /ready`. The frontend begins
 listening after the backend has opened the inventory.

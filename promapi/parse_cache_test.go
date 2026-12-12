@@ -1,6 +1,7 @@
 package promapi
 
 import (
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -210,5 +211,80 @@ func TestQueryExpressionByteLimit(t *testing.T) {
 		if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.expect) {
 			t.Errorf("%s: %d %q", tc.path, w.Code, w.Body)
 		}
+	}
+}
+
+type countingQueryParser struct {
+	parser.Parser
+	calls int
+}
+
+func (p *countingQueryParser) ParseExpr(input string) (parser.Expr, error) {
+	p.calls++
+	return p.Parser.ParseExpr(input)
+}
+
+func TestStrictQueryParseCacheReuse(t *testing.T) {
+	plain := FrontendOptions{Engine: "strict"}
+	cached := FrontendOptions{Engine: "strict", ParseCache: ParseCacheOptions{MaxEntries: 32, MaxBytes: 1 << 20}}
+	for _, route := range []struct {
+		name, prefix string
+		split        time.Duration
+	}{
+		{"direct", "", 0},
+		{"frontend", "/prometheus", 24 * time.Hour},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			control, candidate := http.NewServeMux(), http.NewServeMux()
+			data := strictEngineData()
+			engineRouteAPIWithOptions(t, data, route.split, plain).RegisterQueries(control, "")
+			api := engineRouteAPIWithOptions(t, data, route.split, cached)
+			p := api.parser.(*cachingParser)
+			counter := &countingQueryParser{Parser: p.Parser}
+			p.Parser = counter
+			api.RegisterQueries(candidate, "")
+
+			for _, tt := range []struct {
+				endpoint, query string
+				code            int
+				changesWithGrid bool
+			}{
+				{"query", "  demo_window @ end() offset -250ms", 200, true},
+				{"query_range", "  demo_window offset 250ms @ start()", 200, true},
+				{"query_range", "vector(time())", 200, true},
+				{"query_range", "  sort(demo_order)", 200, true},
+				{"query", "  sum(\n  }", 400, false},
+				{"query_range", "  step()", 400, false},
+				{"query_range", "  demo_window[2m]", 400, false},
+			} {
+				t.Run(tt.query, func(t *testing.T) {
+					req := strictFixtureRequest(route.prefix, tt.endpoint, tt.query)
+					first := req.serve(candidate)
+					want := req.serve(control)
+					if first.Code != tt.code || first.Code != want.Code || first.Body.String() != want.Body.String() {
+						t.Fatalf("first HTTP %d %s; uncached HTTP %d %s", first.Code, first.Body, want.Code, want.Body)
+					}
+					before := counter.calls
+					if tt.changesWithGrid {
+						if tt.endpoint == "query" {
+							req.params.Set("time", "11.8")
+						} else {
+							req.params.Set("start", "11.5")
+							req.params.Set("end", "13.3")
+							req.params.Set("step", "0.5")
+						}
+					}
+					got, want := req.serve(candidate), req.serve(control)
+					if got.Code != want.Code || got.Body.String() != want.Body.String() {
+						t.Fatalf("second HTTP %d %s; uncached HTTP %d %s", got.Code, got.Body, want.Code, want.Body)
+					}
+					// Even a parsed matrix that the range constructor rejects is cached.
+					wantParse := tt.code != 200 && tt.query != "  demo_window[2m]"
+					if reparsed := counter.calls > before; reparsed != wantParse {
+						t.Fatalf("underlying parses after reuse = %d, want parse = %t", counter.calls-before, wantParse)
+					}
+				})
+			}
+		})
 	}
 }
