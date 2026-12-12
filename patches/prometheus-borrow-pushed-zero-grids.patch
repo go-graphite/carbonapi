@@ -1,0 +1,412 @@
+--- a/vendor/github.com/prometheus/prometheus/promql/engine.go
++++ b/vendor/github.com/prometheus/prometheus/promql/engine.go
+@@ -1497,6 +1497,7 @@
+ 	memory                   *estimatedMemory
+ 	memoryPlan               *memoryPlan
+ 	meterSamples             map[*memoryPlanNode]map[string]memorySamples
++	pushedZeroGrids          *pushedZeroGrids
+ }
+ 
+ // The ordering code needs labels and counts after a parent's evaluator has
+@@ -1832,6 +1833,13 @@
+ 	matrixes := make([]Matrix, len(exprs))
+ 	originalNumSamples := ev.currentSamples
+ 	useSignatures := matching != nil
++	borrowed := ev.pushedZeroGrids
++	var joinGrids *pushedZeroGrids
++	if ev.strictCompatibility && ev.memory == nil && !ev.disableRangeFastPaths &&
++		numSteps > 1 && numSteps <= 32768 && canSharePushedZeroGrids(binary) {
++		joinGrids = &pushedZeroGrids{}
++		borrowed = joinGrids
++	}
+ 
+ 	var warnings annotations.Annotations
+ 	for i, e := range exprs {
+@@ -1850,7 +1858,13 @@
+ 			continue
+ 		}
+ 		// ev.currentSamples will be updated to the correct value within the ev.eval call.
+-		val, ws := ev.eval(ctx, e)
++		var val parser.Value
++		var ws annotations.Annotations
++		if i == 0 && joinGrids != nil {
++			val, ws = ev.evalWithPushedZeroGrids(ctx, e, joinGrids)
++		} else {
++			val, ws = ev.eval(ctx, e)
++		}
+ 		warnings.Merge(ws)
+ 		matrixes[i] = val.(Matrix)
+ 	}
+@@ -1868,10 +1882,22 @@
+ 	}
+ 
+ 	if ev.strictCompatibility && binary != nil && !ev.disableRangeFastPaths && numSteps > 1 {
+-		if mat, ok := ev.rangeEvalFloatBinary(ctx, binary, matrixes, numSteps); ok {
++		if mat, ok := ev.rangeEvalFloatBinary(ctx, binary, matrixes, numSteps, borrowed); ok {
+ 			ev.currentSamples = originalNumSamples + mat.TotalSamples()
+ 			ev.samplesStats.UpdatePeak(ev.currentSamples)
+ 			return mat, warnings
++		}
++	}
++
++	// The ordinary evaluator owns and advances all input slices. A declined
++	// join or scalar operation must therefore have independent buffers.
++	if borrowed != nil {
++		for _, matrix := range matrixes {
++			for i := range matrix {
++				if points := matrix[i].Floats; borrowed.has(points) {
++					matrix[i].Floats = append(ev.getFPointSliceExact(len(points)), points...)
++				}
++			}
+ 		}
+ 	}
+ 
+--- a/vendor/github.com/prometheus/prometheus/promql/range_binary.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_binary.go
+@@ -29,7 +29,7 @@
+ 	hash         uint64
+ }
+ 
+-func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.BinaryExpr, matrices []Matrix, numSteps int) (Matrix, bool) {
++func (ev *evaluator) rangeEvalFloatBinary(ctx context.Context, expr *parser.BinaryExpr, matrices []Matrix, numSteps int, borrowed *pushedZeroGrids) (Matrix, bool) {
+ 	op := expr.Op
+ 	switch op {
+ 	case parser.ADD, parser.SUB, parser.MUL, parser.DIV, parser.POW, parser.MOD, parser.ATAN2,
+@@ -75,7 +75,7 @@
+ 	if numSteps > 32768 {
+ 		return ev.rangeEvalFloatBinarySteps(ctx, expr, left, right, slots, byHash, swap), true
+ 	}
+-	return ev.rangeEvalFloatBinaryPairs(ctx, expr, left, right, slots, byHash, swap, numSteps), true
++	return ev.rangeEvalFloatBinaryPairs(ctx, expr, left, right, slots, byHash, swap, numSteps, borrowed), true
+ }
+ 
+ func (ev *evaluator) rangeEvalFloatBinarySteps(ctx context.Context, expr *parser.BinaryExpr, left, right Matrix, slots []rangeBinarySeries, byHash map[uint64]int, swap bool) Matrix {
+@@ -215,7 +215,7 @@
+ // Match one pair at a time after the plan has ruled out step-dependent errors.
+ // A cursor visits only the pair's points. With a full right grid, its timestamp
+ // determines the matching index directly, including across gaps on the left.
+-func (ev *evaluator) rangeEvalFloatBinaryPairs(ctx context.Context, expr *parser.BinaryExpr, left, right Matrix, slots []rangeBinarySeries, byHash map[uint64]int, swap bool, numSteps int) Matrix {
++func (ev *evaluator) rangeEvalFloatBinaryPairs(ctx context.Context, expr *parser.BinaryExpr, left, right Matrix, slots []rangeBinarySeries, byHash map[uint64]int, swap bool, numSteps int, borrowed *pushedZeroGrids) Matrix {
+ 	if err := contextDone(ctx, "expression evaluation"); err != nil {
+ 		ev.error(err)
+ 	}
+@@ -241,10 +241,17 @@
+ 			ev.error(err)
+ 		}
+ 		points := series.Floats
++		shared := borrowed.has(points)
++		if shared && (!divideByConstant || !(divisor > 0) || math.IsInf(divisor, 1)) {
++			points = append(ev.getFPointSliceExact(len(points)), points...)
++			shared = false
++		}
+ 		counts.add(points, 0)
+ 		slot := &slots[i]
+ 		if slot.rightOrdinal < 0 {
+-			putFPointSlice(points, ev.strictCompatibility)
++			if !shared {
++				putFPointSlice(points, ev.strictCompatibility)
++			}
+ 			continue
+ 		}
+ 		other := right[slot.rightOrdinal].Floats
+@@ -252,13 +259,15 @@
+ 		if divideByConstant {
+ 			// Division by a fixed scalar keeps all points on the input
+ 			// grid. Retain the usual sample accounting and ordering.
+-			for i := range points {
+-				if i%256 == 0 {
+-					if err := contextDone(ctx, "expression evaluation"); err != nil {
+-						ev.error(err)
++			if !shared {
++				for i := range points {
++					if i%256 == 0 {
++						if err := contextDone(ctx, "expression evaluation"); err != nil {
++							ev.error(err)
++						}
+ 					}
+-				}
+-				points[i].F /= divisor
++					points[i].F /= divisor
++				}
+ 			}
+ 			result = points
+ 		} else {
+@@ -301,7 +310,9 @@
+ 			}
+ 		}
+ 		if len(result) == 0 {
+-			putFPointSlice(points, ev.strictCompatibility)
++			if !shared {
++				putFPointSlice(points, ev.strictCompatibility)
++			}
+ 			continue
+ 		}
+ 		slot.Floats = result
+@@ -310,7 +321,9 @@
+ 	}
+ 	for _, series := range right {
+ 		counts.add(series.Floats, 0)
+-		putFPointSlice(series.Floats, ev.strictCompatibility)
++		if !borrowed.has(series.Floats) {
++			putFPointSlice(series.Floats, ev.strictCompatibility)
++		}
+ 	}
+ 	ev.samplesStats.UpdatePeak(counts.peak(ev.currentSamples))
+ 
+--- a/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
++++ b/vendor/github.com/prometheus/prometheus/promql/range_pushdown.go
+@@ -8,6 +8,7 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"math"
+ 	"slices"
+ 
+ 	"github.com/prometheus/prometheus/promql/parser"
+@@ -86,9 +87,11 @@
+ 		}
+ 		var points []FPoint
+ 		var last uint32
+-		if grouped && vs.Timestamp == nil && len(order) == 2 {
+-			points = ev.pushedConstantGrid(s, offset, count)
+-			last = order[0]
++		if grouped && vs.Timestamp == nil {
++			if rank := pushedConstantRank(order, count); rank != 0 {
++				points = ev.pushedConstantGrid(s, offset, count)
++				last = rank
++			}
+ 		}
+ 		if points == nil {
+ 			points, last, it = ev.pushedRangePoints(s, it, order, grouped, vs.Timestamp != nil, offset, capacity, steps)
+@@ -124,6 +127,111 @@
+ 	return mat, warnings, true
+ }
+ 
++// A complete constant grid retains the highest contributing input ordinal.
++func pushedConstantRank(order []uint32, count int) uint32 {
++	if len(order)%2 != 0 {
++		return 0
++	}
++	var last uint32
++	for i := 0; i < len(order); i += 2 {
++		if order[i] == 0 || order[i+1] == 0 || uint64(order[i+1]) > uint64(count) {
++			return 0
++		}
++		last = max(last, order[i])
++		count -= int(order[i+1])
++	}
++	if count != 0 {
++		return 0
++	}
++	return last
++}
++
++// A one-to-many multiplication only reads its one-side grid. Support a
++// literal division on that side when it leaves either signed zero unchanged.
++// Restrict borrowing to this direct pushed expression so no other evaluator
++// can mutate or pool a shared slice.
++func canSharePushedZeroGrids(join *parser.BinaryExpr) bool {
++	if join == nil || join.Op != parser.MUL || join.VectorMatching == nil ||
++		join.VectorMatching.Card != parser.CardOneToMany {
++		return false
++	}
++	lhs := join.LHS
++	unwrapParenExpr(&lhs)
++	div, ok := lhs.(*parser.BinaryExpr)
++	if !ok || div.Op != parser.DIV || div.VectorMatching != nil {
++		return false
++	}
++	rhs := div.RHS
++	unwrapParenExpr(&rhs)
++	if invariant, ok := rhs.(*parser.StepInvariantExpr); ok {
++		rhs = invariant.Expr
++		unwrapParenExpr(&rhs)
++	}
++	literal, ok := rhs.(*parser.NumberLiteral)
++	if !ok || !(literal.Val > 0) || math.IsInf(literal.Val, 1) {
++		return false
++	}
++	lhs = div.LHS
++	unwrapParenExpr(&lhs)
++	agg, ok := lhs.(*parser.AggregateExpr)
++	if !ok || agg.Op != parser.SUM {
++		return false
++	}
++	_, plan := rangePushdownSelector(agg.Expr)
++	return plan != nil
++}
++
++func (ev *evaluator) evalWithPushedZeroGrids(ctx context.Context, expr parser.Expr, grids *pushedZeroGrids) (parser.Value, annotations.Annotations) {
++	prior := ev.pushedZeroGrids
++	ev.pushedZeroGrids = grids
++	defer func() { ev.pushedZeroGrids = prior }()
++	return ev.eval(ctx, expr)
++}
++
++type pushedZeroGridKey struct {
++	first, step int64
++	count       int
++	sign        bool
++}
++
++type pushedZeroGrids struct {
++	byGrid map[pushedZeroGridKey][]FPoint
++	byBase map[*FPoint]struct{}
++	points int
++}
++
++func (g *pushedZeroGrids) has(points []FPoint) bool {
++	if g == nil || len(points) == 0 {
++		return false
++	}
++	_, ok := g.byBase[&points[0]]
++	return ok
++}
++
++func (g *pushedZeroGrids) borrow(first, step int64, value float64, count int) []FPoint {
++	const maxSharedPoints = 64 << 10 // Up to 1 MiB per scoped join.
++	if g == nil || count < 64 || math.Float64bits(value)<<1 != 0 {
++		return nil
++	}
++	key := pushedZeroGridKey{first: first, step: step, count: count, sign: math.Signbit(value)}
++	if points := g.byGrid[key]; points != nil {
++		return points
++	}
++	if count > maxSharedPoints-g.points {
++		return nil
++	}
++	if g.byGrid == nil {
++		g.byGrid = make(map[pushedZeroGridKey][]FPoint)
++		g.byBase = make(map[*FPoint]struct{})
++	}
++	points := make([]FPoint, count)
++	fillConstantGrid(points, first, step, value)
++	g.byGrid[key] = points
++	g.byBase[&points[0]] = struct{}{}
++	g.points += count
++	return points
++}
++
+ // The transport can supply an entire constant grid without per-point iteration.
+ // Leave clipped grids, @ replication and other encodings to the iterator.
+ func (ev *evaluator) pushedConstantGrid(s storage.Series, offset int64, count int) []FPoint {
+@@ -143,11 +251,18 @@
+ 		uint64(count-1) > (uint64(ev.endTimestamp)-uint64(first))/uint64(step) {
+ 		return nil
+ 	}
++	if points := ev.pushedZeroGrids.borrow(first, step, value, count); points != nil {
++		return points
++	}
+ 	points := ev.getFPointSliceExact(count)[:count]
++	fillConstantGrid(points, first, step, value)
++	return points
++}
++
++func fillConstantGrid(points []FPoint, first, step int64, value float64) {
+ 	for i := range points {
+ 		points[i] = FPoint{T: first + int64(i)*step, F: value}
+ 	}
+-	return points
+ }
+ 
+ func (ev *evaluator) pushedRangePoints(s storage.Series, it chunkenc.Iterator, order []uint32, grouped, fixed bool, offset int64, capacity, steps int) ([]FPoint, uint32, chunkenc.Iterator) {
+--- /dev/null
++++ b/vendor/github.com/prometheus/prometheus/promql/pushed_zero_grids_test.go
+@@ -0,0 +1,97 @@
++package promql
++
++import (
++	"math"
++	"slices"
++	"testing"
++
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/promql/parser"
++	"github.com/prometheus/prometheus/util/stats"
++)
++
++func TestPushedZeroGridBinaryMatchesOwned(t *testing.T) {
++	expr := func(query string) *parser.BinaryExpr {
++		t.Helper()
++		node, err := parser.NewParser(parser.Options{}).ParseExpr(query)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return node.(*parser.BinaryExpr)
++	}
++	const steps = 80
++	div := expr("grouped / 2")
++	join := expr("grouped * on (group) group_right () target")
++	var grids pushedZeroGrids
++	run := func(reuse *pushedZeroGrids) (Matrix, int) {
++		t.Helper()
++		ev := &evaluator{
++			startTimestamp: -10, endTimestamp: steps - 11, interval: 1,
++			strictCompatibility: true, maxSamples: 10000, samplesStats: stats.NewQuerySamples(false),
++		}
++		makePoints := func(value float64, readonly bool) []FPoint {
++			if readonly {
++				if points := reuse.borrow(-10, 1, value, steps); points != nil {
++					return points
++				}
++			}
++			points := make([]FPoint, steps)
++			fillConstantGrid(points, -10, 1, value)
++			return points
++		}
++		groups := Matrix{
++			{Metric: labels.FromStrings("group", "a"), Floats: makePoints(0, true)},
++			{Metric: labels.FromStrings("group", "b"), Floats: makePoints(0, true)},
++			{Metric: labels.FromStrings("group", "c"), Floats: makePoints(math.Copysign(0, -1), true)},
++			{Metric: labels.FromStrings("group", "d"), Floats: makePoints(3, true)},
++		}
++		if reuse != nil && (grids.points != 2*steps || &groups[0].Floats[0] != &groups[1].Floats[0] ||
++			&groups[0].Floats[0] == &groups[2].Floats[0] || grids.has(groups[3].Floats)) {
++			t.Fatal("only identical signed zero grids may share points")
++		}
++		ev.currentSamples = 5 * steps
++		divided, ok := ev.rangeEvalFloatBinary(t.Context(), div, []Matrix{groups, {{Floats: makePoints(2, false)}}}, steps, reuse)
++		if !ok {
++			t.Fatal("division declined")
++		}
++		targets := Matrix{
++			{Metric: labels.FromStrings("group", "a", "target", "east"), Floats: makePoints(-2, false)},
++			{Metric: labels.FromStrings("group", "a", "target", "west"), Floats: makePoints(2, false)},
++			{Metric: labels.FromStrings("group", "b", "target", "east"), Floats: makePoints(1, false)},
++			{Metric: labels.FromStrings("group", "c", "target", "east"), Floats: makePoints(1, false)},
++			{Metric: labels.FromStrings("group", "d", "target", "east"), Floats: makePoints(1, false)},
++			{Metric: labels.FromStrings("group", "missing", "target", "east"), Floats: makePoints(1, false)},
++		}
++		ev.currentSamples = (len(divided) + len(targets)) * steps
++		out, ok := ev.rangeEvalFloatBinary(t.Context(), join, []Matrix{divided, targets}, steps, reuse)
++		if !ok {
++			t.Fatal("join declined")
++		}
++		for _, series := range out {
++			if reuse.has(series.Floats) {
++				t.Fatal("join result aliases a borrowed grid")
++			}
++		}
++		slices.SortFunc(out, func(a, b Series) int { return labels.Compare(a.Metric, b.Metric) })
++		return out, ev.samplesStats.PeakSamples
++	}
++	want, wantPeak := run(nil)
++	got, gotPeak := run(&grids)
++	if len(got) != 5 || len(got) != len(want) || gotPeak != wantPeak {
++		t.Fatalf("series or sample accounting changed: %d/%d, %d/%d", len(got), len(want), gotPeak, wantPeak)
++	}
++	for i, ref := range want {
++		if !labels.Equal(ref.Metric, got[i].Metric) || !slices.EqualFunc(ref.Floats, got[i].Floats, func(a, b FPoint) bool {
++			return a.T == b.T && math.Float64bits(a.F) == math.Float64bits(b.F)
++		}) {
++			t.Fatalf("series %s changed when grids were borrowed", ref.Metric)
++		}
++	}
++	for key, points := range grids.byGrid {
++		for _, point := range points {
++			if point.F != 0 || math.Signbit(point.F) != key.sign {
++				t.Fatal("a consumer mutated a borrowed grid")
++			}
++		}
++	}
++}
