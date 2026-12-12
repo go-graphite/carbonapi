@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/go-graphite/carbonapi v0.0.0
-	github.com/go-graphite/go-carbon v0.19.2-0.20261212161513-822a4cf1eafe
+	github.com/go-graphite/go-carbon v0.19.2-0.20261212172555-b78e9432ea35
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/golang/snappy v1.0.0
 	github.com/gorilla/handlers v1.5.2
