@@ -29,7 +29,7 @@ func (t localSelectTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	r.RequestURI = req.URL.RequestURI()
 	r.RemoteAddr = "127.0.0.1:0"
 	w := &selectResponseWriter{header: make(http.Header)}
-	result, _ := t.selectRows(w, r)
+	result, limit := t.selectRows(w, r)
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
@@ -37,7 +37,11 @@ func (t localSelectTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		w.status = http.StatusOK
 	}
 	if w.status != http.StatusOK {
-		return &http.Response{StatusCode: w.status, Header: w.header, Body: io.NopCloser(&w.body)}, nil
+		body := io.NopCloser(&w.body)
+		if limit != nil {
+			body = localSelectLimit{ReadCloser: body, limit: limit}
+		}
+		return &http.Response{StatusCode: w.status, Header: w.header, Body: body}, nil
 	}
 	if result == nil || !canReadLocalRows(r, result) {
 		retry := req.Clone(req.Context())
@@ -54,6 +58,17 @@ func (t localSelectTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		body = &localRangeRows{localRows: rows, result: result.Range}
 	}
 	return &http.Response{StatusCode: w.status, Header: w.header, Body: body}, nil
+}
+
+// The composite only mounts sealed data, so its typed Select rejection
+// carries store-side provenance across the in-process HTTP transport.
+type localSelectLimit struct {
+	io.ReadCloser
+	limit *prom.LimitError
+}
+
+func (r localSelectLimit) SelectLimit() (string, int64) {
+	return r.limit.Reason, r.limit.Limit
 }
 
 func canReadLocalRows(r *http.Request, result *prom.SelectResponse) bool {

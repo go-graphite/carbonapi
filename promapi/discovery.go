@@ -389,29 +389,6 @@ func writeDiscoveryError(w http.ResponseWriter, err error) {
 	}
 }
 
-// Accept only the known store limit shape. Never echo arbitrary backend bodies.
-func backendSeriesLimit(message string) int {
-	var limit int
-	const format = "per-tenant limit exceeded: max_fetched_series_per_query (limit: %d)"
-	if n, _ := fmt.Sscanf(message, format, &limit); n == 1 && limit > 0 && message == fmt.Sprintf(format, limit) {
-		return limit
-	}
-	return 0
-}
-
-type fetchedSeriesLimitError int
-
-func (e fetchedSeriesLimitError) Error() string {
-	return fmt.Sprintf("the query exceeded the maximum number of series (limit: %d series) (err-mimir-max-series-per-query)."+
-		" Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query."+
-		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-fetched-series-per-query, or contact your service administrator.", int(e))
-}
-
-func fetchedSeriesError(limit int) error {
-	const rpc = "rpc error: code = Code(422) desc = "
-	return errors.New(rpc + "expand series set: " + rpc + fetchedSeriesLimitError(limit).Error())
-}
-
 // Write series labels in label order and with the Prometheus label JSON escaping.
 func writeLabelSet(stream *jsoniter.Stream, ls labels.Labels) {
 	stream.WriteObjectStart()

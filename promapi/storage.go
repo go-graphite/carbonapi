@@ -235,8 +235,17 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			var tooMany promql.ErrTooManySamples
 			var status *selectHTTPError
 			var fetched fetchedSeriesLimitError
+			var gateway storeGatewayLimitError
+			var limit *queryLimitError
 			var chunkBytes fetchedChunkBytesLimitError
 			switch {
+			case errors.As(err, &gateway):
+				if fetched, ok := gateway.cause.(fetchedSeriesLimitError); q.remoteRead && ok {
+					return storage.ErrSeriesSet(fetched)
+				}
+				return storage.ErrSeriesSet(gateway)
+			case errors.As(err, &limit):
+				return storage.ErrSeriesSet(limit)
 			case errors.As(err, &chunkBytes):
 				return storage.ErrSeriesSet(chunkBytes)
 			case errors.As(err, &fetched):
@@ -244,11 +253,6 @@ func (q *querier) selectSeries(ctx context.Context, hints *storage.SelectHints, 
 			case errors.As(err, &status) && status.code == http.StatusGatewayTimeout &&
 				status.message == backendQueryTimeout:
 				return storage.ErrSeriesSet(status)
-			case errors.As(err, &status) && (status.code == http.StatusBadRequest || status.code == http.StatusUnprocessableEntity):
-				if limit := backendSeriesLimit(status.message); limit > 0 {
-					return storage.ErrSeriesSet(fetchedSeriesLimitError(limit))
-				}
-				return storage.ErrSeriesSet(promql.ErrStorage{Err: err})
 			case errors.Is(err, errUnsafeRangeSplit), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.As(err, &tooMany):
 				return storage.ErrSeriesSet(err)
 			default:
