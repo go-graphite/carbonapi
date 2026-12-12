@@ -130,9 +130,14 @@ func (r engineRouteRequest) serve(mux http.Handler) *httptest.ResponseRecorder {
 
 func engineRouteAPI(t *testing.T, data []engineFixtureSeries, split time.Duration, mode string) *API {
 	t.Helper()
+	return engineRouteAPIWithOptions(t, data, split, FrontendOptions{Engine: mode})
+}
+
+func engineRouteAPIWithOptions(t *testing.T, data []engineFixtureSeries, split time.Duration, options FrontendOptions) *API {
+	t.Helper()
 	srv := httptest.NewServer(engineFixtureBackend(t, data))
 	t.Cleanup(srv.Close)
-	a, err := NewWithFrontendOptions(nil, []string{"demo"}, nil, split, DiscoveryOptions{}, QueryLimits{}, FrontendOptions{Engine: mode})
+	a, err := NewWithFrontendOptions(nil, []string{"demo"}, nil, split, DiscoveryOptions{}, QueryLimits{}, options)
 	if err != nil {
 		t.Fatal(err)
 	}

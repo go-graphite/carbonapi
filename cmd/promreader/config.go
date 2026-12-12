@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,8 +45,12 @@ func loadConfig(filename string) (readerConfig, error) {
 	if err := input.Decode(new(any)); err != io.EOF {
 		return cfg, errors.New("reader config requires a single YAML document")
 	}
+	var metadata mapstructure.Metadata
 	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
-		Result: &cfg, ErrorUnused: true, DecodeHook: mapstructure.StringToTimeDurationHookFunc(),
+		Result:      &cfg,
+		ErrorUnused: true,
+		Metadata:    &metadata,
+		DecodeHook:  mapstructure.StringToTimeDurationHookFunc(),
 	})
 	if err != nil {
 		return cfg, err
@@ -59,7 +64,10 @@ func loadConfig(filename string) (readerConfig, error) {
 	if p := cfg.Prefix; p != "" && (p == "/" || p[0] != '/' || path.Clean(p) != p || strings.ContainsAny(p, "{}% \t\r\n")) {
 		return cfg, errors.New("prefix must be a clean absolute path without a trailing slash")
 	}
-	p := cfg.Prometheus
+	p := &cfg.Prometheus
+	if p.Engine == "strict" && slices.Contains(metadata.Unset, "Prometheus.parse_cache") {
+		p.ParseCache = promapi.ParseCacheOptions{MaxEntries: 1024, MaxBytes: 8 << 20}
+	}
 	if p.SplitQueriesByInterval < 0 || p.SplitQueriesByInterval%time.Millisecond != 0 {
 		return cfg, errors.New("prometheus.split_queries_by_interval must be zero or a positive whole number of milliseconds")
 	}

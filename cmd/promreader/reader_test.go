@@ -99,6 +99,31 @@ func TestReaderConfig(t *testing.T) {
 	}
 }
 
+func TestReaderParseCacheConfig(t *testing.T) {
+	dir := t.TempDir()
+	const config = "listen: '127.0.0.1:0'\nprometheus:\n  allowed_tenants: [example.team]\n"
+	for _, tt := range []struct {
+		name, options string
+		want          promapi.ParseCacheOptions
+	}{
+		{name: "strict default", options: "  engine: strict\n", want: promapi.ParseCacheOptions{MaxEntries: 1024, MaxBytes: 8 << 20}},
+		{name: "strict disabled", options: "  engine: strict\n  parse_cache: {max_entries: 0, max_bytes: 0}\n"},
+		{name: "strict override", options: "  engine: strict\n  parse_cache: {max_entries: 32, max_bytes: 4096}\n", want: promapi.ParseCacheOptions{MaxEntries: 32, MaxBytes: 4096}},
+		{name: "parallel", options: "  engine: parallel\n"},
+		{name: "default engine"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadConfig(writeConfig(t, dir, "reader.yaml", config+tt.options))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Prometheus.ParseCache; got != tt.want {
+				t.Fatalf("parse cache = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSealedBackendConfig(t *testing.T) {
 	dir := t.TempDir()
 	local := fmt.Sprintf("prom-parts-path = %q", fixtureRoot(t))
