@@ -1,7 +1,6 @@
-FROM golang:1.26-alpine AS builder
+FROM golang:alpine AS builder
 ARG TARGETARCH
 ARG GOCACHE=/tmp
-ENV GOTOOLCHAIN=local
 
 RUN apk --no-cache add --update make gcc git musl-dev
 

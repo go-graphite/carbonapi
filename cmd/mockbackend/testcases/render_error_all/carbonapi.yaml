@@ -43,7 +43,7 @@ upstreams:
             maxIdleConnsPerHost: 1000
             timeouts:
                 find: "600s"
-                render: "500ms"
+                render: "5s"
                 connect: "200ms"
             servers:
                 - "http://127.0.0.1:9070"

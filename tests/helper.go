@@ -161,10 +161,27 @@ type SummarizeEvalTestItem struct {
 }
 
 func InitTestSummarize() (int64, int64, int64) {
-	// Use UTC to match the Unix timestamps in the test expectations.
-	tenThirtyTwo := time.Date(2014, time.September, 10, 10, 32, 0, 0, time.UTC).Unix()
-	tenFiftyNine := time.Date(2014, time.September, 10, 10, 59, 0, 0, time.UTC).Unix()
-	tenThirty := time.Date(2014, time.September, 10, 10, 30, 0, 0, time.UTC).Unix()
+	t0, err := time.Parse(time.UnixDate, "Wed Sep 10 10:32:00 CEST 2014")
+	if err != nil {
+		panic(err)
+	}
+
+	tenThirtyTwo := t0.Unix()
+
+	t0, err = time.Parse(time.UnixDate, "Wed Sep 10 10:59:00 CEST 2014")
+	if err != nil {
+		panic(err)
+	}
+
+	tenFiftyNine := t0.Unix()
+
+	t0, err = time.Parse(time.UnixDate, "Wed Sep 10 10:30:00 CEST 2014")
+	if err != nil {
+		panic(err)
+	}
+
+	tenThirty := t0.Unix()
+
 	return tenThirtyTwo, tenFiftyNine, tenThirty
 }
 

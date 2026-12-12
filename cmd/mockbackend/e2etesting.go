@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	merry2 "github.com/ansel1/merry"
@@ -434,40 +435,27 @@ func doTest(logger *zap.Logger, t *Query, verbose bool) []error {
 	return failures
 }
 
-func e2eTest(logger *zap.Logger, noapp, breakOnError, verbose bool) (failed bool) {
+func e2eTest(logger *zap.Logger, noapp, breakOnError, verbose bool) bool {
+	failed := false
 	logger.Info("will run test",
 		zap.Any("config", cfg.Test),
 	)
-	var runningApps []*runner
-	defer func() {
-		for _, app := range runningApps {
-			app.finish()
-			if failed {
-				logger.Info("app output", zap.String("app", app.name), zap.String("out", app.out.String()))
-			}
-		}
-	}()
-
+	runningApps := make(map[string]*runner)
 	if !noapp {
-		for _, app := range cfg.Test.Apps {
-			r, err := startApp(app)
-			if err != nil {
-				logger.Error("failed to start test app", zap.Error(err))
-				return true
-			}
-			runningApps = append(runningApps, r)
+		wgStart := sync.WaitGroup{}
+		for i, c := range cfg.Test.Apps {
+			r := new(&cfg.Test.Apps[i], logger)
+			wgStart.Add(1)
+			runningApps[c.Name] = r
+			go func() {
+				wgStart.Done()
+				r.Run()
+			}()
 		}
-		if len(runningApps) > 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			logger.Info("waiting for test endpoints")
-			err := waitForApps(ctx, runningApps, cfg.Test.Queries)
-			cancel()
-			if err != nil {
-				logger.Error("test apps not ready", zap.Error(err))
-				return true
-			}
-			logger.Info("all test endpoints ready")
-		}
+
+		wgStart.Wait()
+		logger.Info("will sleep for 1 seconds to start all required apps")
+		time.Sleep(1 * time.Second)
 	}
 
 	for _, t := range cfg.Test.Queries {
@@ -478,9 +466,9 @@ func e2eTest(logger *zap.Logger, noapp, breakOnError, verbose bool) (failed bool
 				zap.Errors("failures", failures),
 				zap.String("url", t.URL), zap.String("type", t.Type), zap.String("body", t.Body),
 			)
-			for _, app := range runningApps {
-				if app.exited() {
-					logger.Error("unexpected app exit", zap.String("app", app.name), zap.Error(app.err))
+			for _, v := range runningApps {
+				if !v.IsRunning() {
+					logger.Error("unexpected app crash", zap.Any("app", v))
 				}
 			}
 			if breakOnError {
@@ -499,8 +487,16 @@ func e2eTest(logger *zap.Logger, noapp, breakOnError, verbose bool) (failed bool
 		}
 	}
 
+	logger.Info("shutting down running application")
+	for _, v := range runningApps {
+		v.Finish()
+	}
+
 	if failed {
 		logger.Error("tests failed")
+		for _, v := range runningApps {
+			logger.Info("app out", zap.Any("app", v), zap.String("out", v.Out()))
+		}
 	} else {
 		logger.Info("All tests OK")
 	}

@@ -70,7 +70,6 @@ type DurationTruncate struct {
 }
 
 type ConfigType struct {
-	Prometheus                 PrometheusConfig   `mapstructure:"prometheus" json:",omitzero"`
 	ExtrapolateExperiment      bool               `mapstructure:"extrapolateExperiment"`
 	Logger                     []zapwriter.Config `mapstructure:"logger"`
 	Listen                     string             `mapstructure:"listen"`
