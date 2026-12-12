@@ -231,18 +231,31 @@ func (b backend) readSelectWithCapabilities(ctx context.Context, path string, re
 	if resp.StatusCode != http.StatusOK {
 		// Keep the diagnostic bounded and accept only recognized query-limit
 		// responses from sample reads. Backend error pages stay private.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4097))
+		query := path == selectPath && !req.LabelsOnly
+		limitStatus := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity
+		if query && limitStatus {
+			if typed, ok := resp.Body.(selectLimitResponse); ok {
+				reason, limit := typed.SelectLimit()
+				if err := storeFetchLimit(reason, limit, req.MaxChunkBytes, resp.Header); err != nil {
+					return err
+				}
+			}
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
 		var message string
-		if len(body) <= 4096 {
+		if readErr == nil && len(body) <= 4096 {
 			message = strings.TrimSuffix(string(body), "\n")
 		}
-		if req.MaxChunkBytes > 0 && resp.StatusCode == http.StatusBadRequest &&
-			message == fmt.Sprintf("per-tenant limit exceeded: max_fetched_chunk_bytes_per_query (limit: %d)", req.MaxChunkBytes) {
-			return fetchedChunkBytesLimitError(req.MaxChunkBytes)
-		}
-		if path == selectPath && !req.LabelsOnly &&
-			backendSeriesLimit(message) == 0 && message != backendQueryTimeout {
-			message = ""
+		if query {
+			if limitStatus {
+				reason, limit := parseStoreFetchLimit(message)
+				if err := storeFetchLimit(reason, limit, req.MaxChunkBytes, resp.Header); err != nil {
+					return err
+				}
+			}
+			if message != backendQueryTimeout {
+				message = ""
+			}
 		}
 		return &selectHTTPError{code: resp.StatusCode, path: path, message: message}
 	}

@@ -46,7 +46,7 @@ func TestStrictDisjointOrDemandError(t *testing.T) {
 			api.RegisterQueries(mux, "")
 			expr := fmt.Sprintf(`label_replace(demo_left,"kind","left","","") or %s label_replace(demo_right,"kind","right","","")`, tc.matching)
 			got := strictFixtureRequest("", "query", expr).serve(mux)
-			want := fmt.Sprintf(`{"status":"error","errorType":"execution","error":%q}`, fetchedSeriesLimitError(tc.wantLimit).Error())
+			want := fmt.Sprintf(`{"status":"error","errorType":"execution","error":%q}`, fetchedSeriesError(tc.wantLimit).Error())
 			if got.Code != 422 || got.Body.String() != want {
 				t.Fatalf("got %d %s, want 422 %s", got.Code, got.Body, want)
 			}

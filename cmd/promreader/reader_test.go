@@ -154,6 +154,46 @@ fixture = "0000000000000000000000000000000000000000000000000000000000000001"
 	}
 }
 
+func TestSealedSeriesLimitHTTPDifferential(t *testing.T) {
+	maxCPU := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(maxCPU) })
+	storage := fmt.Sprintf("prom-parts-path = %q", fixtureRoot(t)) + "\n[v2.prom-query]\nmax_fetched_series_per_query = 1\n"
+	config := writeConfig(t, t.TempDir(), "carbon.conf", fmt.Sprintf(sealedConfig, "127.0.0.1:0", storage))
+	app, err := sealedBackend(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(app.Stop)
+	wire := &http.Transport{}
+	t.Cleanup(wire.CloseIdleConnections)
+	local := localSelectTransport{selectRows: app.Carbonserver.SelectInProcess, wire: wire}
+	address := "http://" + app.Carbonserver.HTTPListener().Addr().String()
+	const want = `{"status":"error","errorType":"execution","error":"rpc error: code = Code(422) desc = expand series set: rpc error: code = Code(422) desc = the query exceeded the maximum number of series (limit: 1 series) (err-mimir-max-series-per-query). Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query. Otherwise, to adjust the related per-tenant limit, configure -querier.max-fetched-series-per-query, or contact your service administrator."}`
+	for _, tc := range []struct {
+		name      string
+		transport http.RoundTripper
+	}{{"in-process", local}, {"HTTP", wire}} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, err := promapi.NewWithBackendTransport(address, tc.transport, []string{fixtureTenant}, 0,
+				promapi.DiscoveryOptions{}, promapi.QueryLimits{}, promapi.FrontendOptions{Engine: "strict"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := url.QueryEscape(`{__name__=~".+"}`)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/query?query="+query+"&time=0.005", nil)
+			r.Header.Set(promapi.TenantHeader, fixtureTenant)
+			w := httptest.NewRecorder()
+			readerHandler(api, "").ServeHTTP(w, r)
+			if w.Code != http.StatusUnprocessableEntity || w.Body.String() != want {
+				t.Fatalf("got %d %s, want 422 %s", w.Code, w.Body, want)
+			}
+		})
+	}
+}
+
 func TestSelectHTTPDifferential(t *testing.T) {
 	maxCPU := runtime.GOMAXPROCS(0)
 	t.Cleanup(func() { runtime.GOMAXPROCS(maxCPU) })

@@ -199,6 +199,7 @@ func (a *API) writeEvaluationError(w http.ResponseWriter, err error) {
 	var size *responseSizeError
 	var limit *queryLimitError
 	var timeout promql.ErrQueryTimeout
+	var gateway storeGatewayLimitError
 	var chunkBytes fetchedChunkBytesLimitError
 	var memory promql.ErrEstimatedMemoryLimit
 	var fetched fetchedSeriesLimitError
@@ -206,6 +207,8 @@ func (a *API) writeEvaluationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &size):
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large_entry", size)
+	case errors.As(err, &gateway):
+		writeQueryError(w, gateway)
 	case errors.As(err, &chunkBytes):
 		writeQueryError(w, chunkBytes)
 	case errors.As(err, &fetched):
@@ -233,12 +236,4 @@ func estimatedMemoryLimitError(limit uint64) error {
 		" (err-mimir-max-estimated-memory-consumption-per-query). Consider reducing the time range and/or number of series selected by the query."+
 		" One way to reduce the number of selected series is to add more label matchers to the query."+
 		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-estimated-memory-consumption-per-query, or contact your service administrator.", limit)
-}
-
-type fetchedChunkBytesLimitError int64
-
-func (e fetchedChunkBytesLimitError) Error() string {
-	return fmt.Sprintf("the query exceeded the aggregated chunks size limit (limit: %d bytes) (err-mimir-max-chunks-bytes-per-query)."+
-		" Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query."+
-		" Otherwise, to adjust the related per-tenant limit, configure -querier.max-fetched-chunk-bytes-per-query, or contact your service administrator.", int64(e))
 }
